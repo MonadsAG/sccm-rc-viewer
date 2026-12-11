@@ -43,6 +43,45 @@ pub fn resolve(
     Ok(creds)
 }
 
+/// Hint shown for a reference this server does not know.
+const REF_HELP: &str = r#"use "logon" or "logon:DOMAIN\user""#;
+
+/// The password a `type_text` `secret_ref` names, so the client never has to
+/// send it. Only the viewer's logon items (Keychain service `SCCM RC logon`)
+/// can be referenced, never other Keychain entries:
+///
+/// - `logon`: the session's account, resolved like the headless logon
+///   ([`resolve`], so `SCCM_PASS` is the fallback);
+/// - `logon:DOMAIN\user`: the saved item of that account (no fallback).
+///
+/// Errors name the account at most, never the password or its length.
+pub fn secret_for_ref(
+    reference: &str,
+    env: impl Fn(&str) -> Option<String>,
+    last_user: Option<String>,
+    keychain: Lookup,
+) -> Result<String, String> {
+    let reference = reference.trim();
+    if reference == "logon" {
+        return resolve(env, last_user, keychain)
+            .map(|c| c.password.clone())
+            .map_err(|e| format!("secret_ref: {e}"));
+    }
+    let Some(account) = reference.strip_prefix("logon:").map(str::trim) else {
+        return Err(format!("secret_ref: unknown reference ({REF_HELP})"));
+    };
+    if account.is_empty() {
+        return Err(format!("secret_ref: no account given ({REF_HELP})"));
+    }
+    let domain = env("SCCM_DOMAIN").filter(|d| !d.trim().is_empty());
+    let account = LogonCredentials::parse(account, domain.as_deref(), "")
+        .map_err(|e| format!("secret_ref: invalid user name: {e}"))?
+        .display_name();
+    keychain(&account).ok_or_else(|| {
+        format!("secret_ref: no saved password for {account}; log on once with the viewer and tick \"save password\"")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +148,59 @@ mod tests {
     fn no_password_errors() {
         let e = resolve(env_of(&[("SCCM_USER", "CORP\\alice")]), None, kc_none).unwrap_err();
         assert_eq!(e, CredError::NoPassword("CORP\\alice".into()));
+    }
+
+    #[test]
+    fn secret_ref_logon_uses_the_session_account() {
+        let p = secret_for_ref("logon", env_of(&[]), Some("CORP\\alice".into()), kc_alice);
+        assert_eq!(p.unwrap(), "from-keychain");
+    }
+
+    #[test]
+    fn secret_ref_logon_falls_back_to_env_password() {
+        let p = secret_for_ref(
+            "logon",
+            env_of(&[("SCCM_USER", "CORP\\alice"), ("SCCM_PASS", "from-env")]),
+            None,
+            kc_none,
+        );
+        assert_eq!(p.unwrap(), "from-env");
+    }
+
+    #[test]
+    fn secret_ref_explicit_account() {
+        let p = secret_for_ref(
+            " logon: corp\\Alice ",
+            env_of(&[("SCCM_USER", "OTHER\\bob")]),
+            None,
+            |a| (a.eq_ignore_ascii_case("CORP\\alice")).then(|| "from-keychain".to_string()),
+        );
+        assert_eq!(p.unwrap(), "from-keychain");
+    }
+
+    #[test]
+    fn secret_ref_explicit_account_ignores_env_password() {
+        let e = secret_for_ref(
+            "logon:CORP\\alice",
+            env_of(&[("SCCM_PASS", "from-env")]),
+            None,
+            kc_none,
+        )
+        .unwrap_err();
+        assert!(e.contains("no saved password for CORP\\alice"), "{e}");
+        assert!(!e.contains("from-env"));
+    }
+
+    #[test]
+    fn secret_ref_errors_never_leak_and_name_the_problem() {
+        let e = secret_for_ref("logon", env_of(&[]), None, kc_alice).unwrap_err();
+        assert!(e.starts_with("secret_ref: "), "{e}");
+        for bad in ["", "keychain:x", "logon:", "logonx", "LOGON"] {
+            let e =
+                secret_for_ref(bad, env_of(&[]), Some("CORP\\alice".into()), kc_alice).unwrap_err();
+            assert!(e.contains("secret_ref"), "{bad:?}: {e}");
+            assert!(!e.contains("from-keychain"));
+        }
     }
 
     #[test]

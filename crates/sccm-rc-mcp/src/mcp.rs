@@ -1,5 +1,7 @@
 //! Minimal MCP server: newline-delimited JSON-RPC 2.0 over stdio.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -9,13 +11,32 @@ use crate::tools::{self, Call};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// Resolves `secret_ref`s; see [`tools::SecretSource`].
+pub type Secrets = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
 pub struct Server {
     backend: Box<dyn Backend + Send>,
+    secrets: Secrets,
 }
 
 impl Server {
+    /// A server whose `secret_ref`s come from the viewer's Keychain items.
     pub fn new(backend: Box<dyn Backend + Send>) -> Self {
-        Self { backend }
+        Self::with_secrets(
+            backend,
+            Arc::new(|r: &str| {
+                crate::creds::secret_for_ref(
+                    r,
+                    |k| std::env::var(k).ok(),
+                    crate::creds::last_user(),
+                    sccm_rc_core::keychain::load,
+                )
+            }),
+        )
+    }
+
+    pub fn with_secrets(backend: Box<dyn Backend + Send>, secrets: Secrets) -> Self {
+        Self { backend, secrets }
     }
 
     pub async fn serve<R, W>(&mut self, mut input: R, mut output: W) -> Result<()>
@@ -96,9 +117,15 @@ impl Server {
             return tools::error_result("tools/call needs a tool name".into());
         };
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-        let call = match tools::parse(name, &args) {
-            Ok(c) => c,
-            Err(e) => return tools::error_result(e),
+        // A secret_ref reads the Keychain, which can block on a system dialog.
+        let secrets = self.secrets.clone();
+        let tool = name.to_string();
+        let parsed =
+            tokio::task::spawn_blocking(move || tools::parse(&tool, &args, &*secrets)).await;
+        let call = match parsed {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return tools::error_result(e),
+            Err(e) => return tools::error_result(format!("argument parsing failed: {e}")),
         };
         match call {
             Call::Connect {
@@ -262,6 +289,37 @@ mod tests {
         assert!(!out.contains("hunter22"), "{out}");
         assert!(out.contains("8 characters"), "{out}");
         assert_eq!(cmds.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn secret_ref_is_resolved_by_the_server_and_never_echoed() {
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let mut s = Server::with_secrets(
+            Box::new(FakeBackend {
+                cmds: cmds.clone(),
+                reply: Reply::Ok {
+                    text: "typed from-keychain".into(),
+                },
+            }),
+            Arc::new(|r: &str| match r {
+                "logon" => Ok("from-keychain".into()),
+                _ => Err("secret_ref: unknown reference".into()),
+            }),
+        );
+        let r = rpc(&mut s, call("type_text", json!({"secret_ref":"logon"}))).await;
+        let out = r.to_string();
+        assert!(!out.contains("from-keychain"), "{out}");
+        assert!(out.contains("13 characters (secret)"), "{out}");
+        assert_eq!(
+            cmds.lock().unwrap().as_slice(),
+            [Command::TypeText {
+                text: "from-keychain".into(),
+                secret: true
+            }]
+        );
+        let r = rpc(&mut s, call("type_text", json!({"secret_ref":"x"}))).await;
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(cmds.lock().unwrap().len(), 1, "nothing typed on error");
     }
 
     #[tokio::test]

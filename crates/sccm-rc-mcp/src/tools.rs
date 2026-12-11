@@ -15,6 +15,12 @@ pub enum Call {
     Run(Command),
 }
 
+/// Resolves a `type_text` `secret_ref` to the password (see
+/// [`crate::creds::secret_for_ref`]). Errors must not contain the password.
+pub type SecretSource<'a> = &'a dyn Fn(&str) -> Result<String, String>;
+
+const SECRET_REF_HELP: &str = "Type a saved password without sending it: \"logon\" = the saved logon password of the session's account, \"logon:DOMAIN\\user\" = that account's. The server reads it from the viewer's Keychain item; it never appears in any reply. Use instead of text.";
+
 const STEP_TYPES: [&str; 6] = ["click", "move", "scroll", "type_text", "key", "wait"];
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -40,6 +46,7 @@ pub fn list() -> Vec<Value> {
         "double": {"type":"boolean"},
         "amount": {"type":"integer"},
         "text": {"type":"string"}, "secret": {"type":"boolean"},
+        "secret_ref": {"type":"string","description": SECRET_REF_HELP},
         "combo": {"type":"string"},
         "change": {"type":"boolean"},
         "stable_ms": {"type":"integer","minimum":1},
@@ -106,12 +113,13 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "type_text",
-            "Type text on the till. Layout-independent (works whatever the till's keyboard layout). Set secret=true for passwords so the text is never logged or echoed.",
+            "Type text on the till. Layout-independent (works whatever the till's keyboard layout). Give exactly one of text or secret_ref. For a saved logon password use secret_ref (e.g. \"logon\"): the server types it from the Keychain and the password never passes through you. Never put a password in text. Set secret=true for other sensitive text so it is never logged or echoed.",
             json!({
                 "text": {"type":"string"},
-                "secret": {"type":"boolean","description":"Mark as a password (default false)"}
+                "secret_ref": {"type":"string","description": SECRET_REF_HELP},
+                "secret": {"type":"boolean","description":"Mark text as sensitive (default false; always true with secret_ref)"}
             }),
-            &["text"],
+            &[],
         ),
         tool(
             "key",
@@ -124,7 +132,7 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "batch",
-            "Run several steps in order in one call; stops at the first failing step. Each step is {type: click|move|scroll|type_text|key|wait, ...same arguments as that tool}. Batches cannot be nested.",
+            "Run several steps in order in one call; stops at the first failing step. Each step is {type: click|move|scroll|type_text|key|wait, ...same arguments as that tool}; type_text steps take secret_ref too, e.g. [{type:type_text,secret_ref:\"logon\"},{type:key,combo:Enter}]. Batches cannot be nested.",
             json!({"steps": {
                 "type":"array","minItems":1,
                 "items": {"type":"object","properties": step_props,"required":["type"]}
@@ -150,7 +158,27 @@ pub fn list() -> Vec<Value> {
     ]
 }
 
-fn to_command(cmd: &str, mut obj: Map<String, Value>) -> Result<Command, String> {
+fn to_command(
+    cmd: &str,
+    mut obj: Map<String, Value>,
+    secrets: SecretSource,
+) -> Result<Command, String> {
+    match obj.remove("secret_ref") {
+        None | Some(Value::Null) => {
+            if cmd == "type_text" && !obj.contains_key("text") {
+                return Err("type_text needs text or secret_ref".into());
+            }
+        }
+        Some(_) if cmd != "type_text" => return Err(format!("{cmd} does not take secret_ref")),
+        Some(_) if obj.contains_key("text") => {
+            return Err("type_text takes text or secret_ref, not both".into())
+        }
+        Some(Value::String(r)) => {
+            obj.insert("text".into(), Value::String(secrets(&r)?));
+            obj.insert("secret".into(), Value::Bool(true));
+        }
+        Some(_) => return Err("secret_ref must be a string".into()),
+    }
     obj.insert("cmd".into(), Value::String(cmd.into()));
     serde_json::from_value(Value::Object(obj)).map_err(|e| {
         if cmd == "type_text" || cmd == "key" {
@@ -163,7 +191,7 @@ fn to_command(cmd: &str, mut obj: Map<String, Value>) -> Result<Command, String>
 }
 
 /// Map a tool name and its arguments to a call. Errors become tool errors.
-pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
+pub fn parse(name: &str, args: &Value, secrets: SecretSource) -> Result<Call, String> {
     let obj = match args {
         Value::Object(m) => m.clone(),
         Value::Null => Map::new(),
@@ -193,7 +221,7 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
         "disconnect" => Command::Disconnect,
         "status" => Command::Status,
         "screenshot" | "click" | "move" | "scroll" | "type_text" | "key" | "wait" => {
-            to_command(name, obj)?
+            to_command(name, obj, secrets)?
         }
         "batch" => {
             let steps = obj
@@ -213,7 +241,7 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
                 if !STEP_TYPES.contains(&t.as_str()) {
                     return Err(format!("step {i}: unsupported type {t:?}"));
                 }
-                out.push(to_command(&t, step).map_err(|e| format!("step {i}: {e}"))?);
+                out.push(to_command(&t, step, secrets).map_err(|e| format!("step {i}: {e}"))?);
             }
             Command::Batch { steps: out }
         }
@@ -332,8 +360,114 @@ pub fn secret_input(cmd: &Command) -> Option<Secret> {
 mod tests {
     use super::*;
 
+    /// Parse with a fake Keychain: `logon` resolves to "from-keychain".
+    fn parse_t(name: &str, args: &Value) -> Result<Call, String> {
+        parse(name, args, &|r: &str| match r {
+            "logon" => Ok("from-keychain".into()),
+            _ => Err("secret_ref: unknown reference".into()),
+        })
+    }
+
+    fn run_cmd(call: Call) -> Command {
+        match call {
+            Call::Run(c) => c,
+            Call::Connect { .. } => panic!("not a command"),
+        }
+    }
+
+    #[test]
+    fn secret_ref_types_the_resolved_password_as_secret() {
+        let cmd = run_cmd(parse_t("type_text", &json!({"secret_ref":"logon"})).unwrap());
+        assert_eq!(
+            cmd,
+            Command::TypeText {
+                text: "from-keychain".into(),
+                secret: true
+            }
+        );
+        // Even secret=false cannot make it echo.
+        let cmd =
+            run_cmd(parse_t("type_text", &json!({"secret_ref":"logon","secret":false})).unwrap());
+        assert!(matches!(cmd, Command::TypeText { secret: true, .. }));
+        let r = result(
+            Reply::Ok {
+                text: "typed".into(),
+            },
+            secret_input(&cmd),
+        );
+        assert_eq!(ok_text(&r), "typed 13 characters (secret)");
+        assert!(!format!("{cmd:?}").contains("from-keychain"));
+    }
+
+    #[test]
+    fn secret_ref_in_a_batch_step() {
+        let cmd = run_cmd(
+            parse_t(
+                "batch",
+                &json!({"steps":[{"type":"type_text","secret_ref":"logon"},{"type":"key","combo":"Enter"}]}),
+            )
+            .unwrap(),
+        );
+        let Command::Batch { steps } = &cmd else {
+            panic!()
+        };
+        assert_eq!(
+            steps[0],
+            Command::TypeText {
+                text: "from-keychain".into(),
+                secret: true
+            }
+        );
+        assert!(matches!(secret_input(&cmd), Some(Secret::Batch(2))));
+    }
+
+    #[test]
+    fn secret_ref_and_text_are_exclusive() {
+        let e = parse_t("type_text", &json!({"secret_ref":"logon","text":"hunter2"}))
+            .err()
+            .unwrap();
+        assert!(e.contains("not both"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+        let e = parse_t("type_text", &json!({})).err().unwrap();
+        assert!(e.contains("text or secret_ref"), "{e}");
+        let e = parse_t("type_text", &json!({"secret_ref":7}))
+            .err()
+            .unwrap();
+        assert!(e.contains("secret_ref must be a string"), "{e}");
+    }
+
+    #[test]
+    fn secret_ref_errors_pass_through_and_only_type_text_takes_it() {
+        let e = parse_t("type_text", &json!({"secret_ref":"other"}))
+            .err()
+            .unwrap();
+        assert_eq!(e, "secret_ref: unknown reference");
+        let e = parse_t(
+            "batch",
+            &json!({"steps":[{"type":"type_text","secret_ref":"other"}]}),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e, "step 0: secret_ref: unknown reference");
+        // Other commands reject it as an unknown argument.
+        assert!(parse_t("key", &json!({"combo":"a","secret_ref":"logon"})).is_err());
+    }
+
+    #[test]
+    fn schema_offers_secret_ref() {
+        let tools = list();
+        let tt = tools.iter().find(|t| t["name"] == "type_text").unwrap();
+        assert!(tt["inputSchema"]["properties"]["secret_ref"].is_object());
+        assert_eq!(tt["inputSchema"]["required"], json!([]));
+        let batch = tools.iter().find(|t| t["name"] == "batch").unwrap();
+        assert!(
+            batch["inputSchema"]["properties"]["steps"]["items"]["properties"]["secret_ref"]
+                .is_object()
+        );
+    }
+
     fn connect_mode(args: Value) -> Result<Option<ConnectMode>, String> {
-        match parse("connect", &args)? {
+        match parse_t("connect", &args)? {
             Call::Connect { mode, .. } => Ok(mode),
             Call::Run(_) => panic!("not a connect"),
         }
@@ -341,7 +475,7 @@ mod tests {
 
     #[test]
     fn secret_key_is_never_echoed() {
-        let call = parse("key", &json!({"combo":"7","secret":true})).unwrap();
+        let call = parse_t("key", &json!({"combo":"7","secret":true})).unwrap();
         let Call::Run(cmd) = call else { panic!() };
         assert!(!format!("{cmd:?}").contains('7'), "{cmd:?}");
         let secret = secret_input(&cmd);
@@ -362,12 +496,12 @@ mod tests {
         );
         assert!(!e.to_string().contains('7'), "{e}");
         // Wrong type for combo: serde's message must not quote the value.
-        let bad = parse("key", &json!({"combo":4711,"secret":true}))
+        let bad = parse_t("key", &json!({"combo":4711,"secret":true}))
             .err()
             .unwrap();
         assert!(!bad.contains("4711"), "{bad}");
         // In a batch the whole result is ours.
-        let call = parse(
+        let call = parse_t(
             "batch",
             &json!({"steps":[{"type":"key","combo":"4","secret":true},{"type":"key","combo":"Enter"}]}),
         )
