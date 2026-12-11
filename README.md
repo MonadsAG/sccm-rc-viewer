@@ -314,8 +314,9 @@ fractions from 0 to 1 of the desktop with `relative: true`.
     it from a screenshot. Only connect clients you trust with that account.
 - **Headless logon without anyone at the Mac.** The headless session reads
   the viewer's saved password when it connects. macOS may ask once whether
-  `sccm-rc-mcp` may read it (and again after an update while releases are not
-  signed with a Developer ID). If nobody answers within 30 s, `connect` says
+  `sccm-rc-mcp` may read it. With the signed release the answer survives
+  updates; a locally built (ad-hoc signed) app is asked again after each
+  rebuild. If nobody answers within 30 s, `connect` says
   so instead of hanging; the dialog stays open, and once someone clicks
   *Always Allow*, later connects need nobody.
 - **Audit log.** `connect`, `disconnect` and every action go to the viewer's
