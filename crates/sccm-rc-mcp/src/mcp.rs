@@ -1,8 +1,10 @@
 //! Minimal MCP server: newline-delimited JSON-RPC 2.0 over stdio.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use sccm_rc_core::agent::proto::Command;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -11,32 +13,59 @@ use crate::tools::{self, Call};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// Resolves `secret_ref`s; see [`tools::SecretSource`].
-pub type Secrets = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+/// How often `secret_ref` may type the logon password within
+/// [`LOGON_WINDOW`]. Nothing tells the server whether Windows accepted it;
+/// after a password change every typing is a failed logon, and a client
+/// retrying in a loop would lock the domain account. Enough for a logon plus
+/// a UAC prompt plus one retry, below common lockout thresholds.
+pub const LOGON_USES: usize = 3;
+pub const LOGON_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// Rolling count of `secret_ref` typings (see [`LOGON_USES`]).
+#[derive(Default)]
+pub struct LogonBudget {
+    uses: VecDeque<Instant>,
+}
+
+impl LogonBudget {
+    /// Admit `n` more typings at `now`, or refuse them all.
+    pub fn admit(&mut self, n: usize, now: Instant) -> Result<(), String> {
+        while self
+            .uses
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= LOGON_WINDOW)
+        {
+            self.uses.pop_front();
+        }
+        if self.uses.len() + n > LOGON_USES {
+            let wait = self
+                .uses
+                .front()
+                .map(|t| LOGON_WINDOW.saturating_sub(now.duration_since(*t)))
+                .unwrap_or(LOGON_WINDOW);
+            return Err(format!(
+                "secret_ref: the logon password was already typed {} times in the last {} minutes; not typing it again (account lockout risk). If Windows rejected it, the saved password is out of date: log on in the viewer with the new one. Otherwise try again in {} minutes.",
+                self.uses.len(),
+                LOGON_WINDOW.as_secs() / 60,
+                wait.as_secs().div_ceil(60).max(1),
+            ));
+        }
+        self.uses.extend(std::iter::repeat_n(now, n));
+        Ok(())
+    }
+}
 
 pub struct Server {
     backend: Box<dyn Backend + Send>,
-    secrets: Secrets,
+    logon_budget: LogonBudget,
 }
 
 impl Server {
-    /// A server whose `secret_ref`s come from the viewer's Keychain items.
     pub fn new(backend: Box<dyn Backend + Send>) -> Self {
-        Self::with_secrets(
+        Self {
             backend,
-            Arc::new(|r: &str| {
-                crate::creds::secret_for_ref(
-                    r,
-                    |k| std::env::var(k).ok(),
-                    crate::creds::last_user(),
-                    sccm_rc_core::keychain::load,
-                )
-            }),
-        )
-    }
-
-    pub fn with_secrets(backend: Box<dyn Backend + Send>, secrets: Secrets) -> Self {
-        Self { backend, secrets }
+            logon_budget: LogonBudget::default(),
+        }
     }
 
     pub async fn serve<R, W>(&mut self, mut input: R, mut output: W) -> Result<()>
@@ -117,15 +146,9 @@ impl Server {
             return tools::error_result("tools/call needs a tool name".into());
         };
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-        // A secret_ref reads the Keychain, which can block on a system dialog.
-        let secrets = self.secrets.clone();
-        let tool = name.to_string();
-        let parsed =
-            tokio::task::spawn_blocking(move || tools::parse(&tool, &args, &*secrets)).await;
-        let call = match parsed {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => return tools::error_result(e),
-            Err(e) => return tools::error_result(format!("argument parsing failed: {e}")),
+        let call = match tools::parse(name, &args) {
+            Ok(c) => c,
+            Err(e) => return tools::error_result(e),
         };
         match call {
             Call::Connect {
@@ -140,11 +163,26 @@ impl Server {
             Call::Run(cmd) => {
                 // Debug only: it redacts secret text; never serialize a Command here.
                 tracing::info!("tool {name}: {cmd:?}");
+                let uses = logon_uses(&cmd);
+                if uses > 0 {
+                    if let Err(e) = self.logon_budget.admit(uses, Instant::now()) {
+                        return tools::error_result(e);
+                    }
+                }
                 let secret = tools::secret_input(&cmd);
                 let reply = self.backend.run(cmd).await;
                 tools::result(reply, secret)
             }
         }
+    }
+}
+
+/// How many times the command types the logon password.
+fn logon_uses(cmd: &Command) -> usize {
+    match cmd {
+        Command::TypeLogonPassword => 1,
+        Command::Batch { steps } => steps.iter().map(logon_uses).sum(),
+        _ => 0,
     }
 }
 
@@ -160,7 +198,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use sccm_rc_core::agent::proto::{Button, Command, Reply};
+    use sccm_rc_core::agent::proto::{Button, Reply};
     use std::sync::{Arc, Mutex};
 
     struct FakeBackend {
@@ -292,34 +330,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secret_ref_is_resolved_by_the_server_and_never_echoed() {
-        let cmds = Arc::new(Mutex::new(Vec::new()));
-        let mut s = Server::with_secrets(
-            Box::new(FakeBackend {
-                cmds: cmds.clone(),
-                reply: Reply::Ok {
-                    text: "typed from-keychain".into(),
-                },
-            }),
-            Arc::new(|r: &str| match r {
-                "logon" => Ok("from-keychain".into()),
-                _ => Err("secret_ref: unknown reference".into()),
-            }),
-        );
-        let r = rpc(&mut s, call("type_text", json!({"secret_ref":"logon"}))).await;
-        let out = r.to_string();
-        assert!(!out.contains("from-keychain"), "{out}");
-        assert!(out.contains("13 characters (secret)"), "{out}");
-        assert_eq!(
-            cmds.lock().unwrap().as_slice(),
-            [Command::TypeText {
-                text: "from-keychain".into(),
-                secret: true
-            }]
-        );
-        let r = rpc(&mut s, call("type_text", json!({"secret_ref":"x"}))).await;
+    async fn secret_ref_is_sent_as_logon_password_command_and_limited() {
+        let (mut s, cmds) = server(ok());
+        for _ in 0..LOGON_USES {
+            let r = rpc(&mut s, call("type_text", json!({"secret_ref":"logon"}))).await;
+            assert_eq!(r["result"]["isError"], false, "{r}");
+            assert!(r.to_string().contains("logon password (secret)"), "{r}");
+        }
+        assert_eq!(cmds.lock().unwrap().len(), LOGON_USES);
+        assert!(cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| *c == Command::TypeLogonPassword));
+        // One more is refused before anything reaches the backend.
+        let r = rpc(
+            &mut s,
+            call(
+                "batch",
+                json!({"steps":[{"type":"key","combo":"Tab"},{"type":"type_text","secret_ref":"logon"}]}),
+            ),
+        )
+        .await;
         assert_eq!(r["result"]["isError"], true);
-        assert_eq!(cmds.lock().unwrap().len(), 1, "nothing typed on error");
+        assert!(r.to_string().contains("lockout"), "{r}");
+        assert_eq!(cmds.lock().unwrap().len(), LOGON_USES);
+    }
+
+    #[test]
+    fn logon_budget_window() {
+        let t0 = Instant::now();
+        let mut b = LogonBudget::default();
+        b.admit(2, t0).unwrap();
+        // A batch that would go over is refused as a whole.
+        assert!(b.admit(2, t0).is_err());
+        b.admit(1, t0 + Duration::from_secs(60)).unwrap();
+        let e = b.admit(1, t0 + Duration::from_secs(120)).unwrap_err();
+        assert!(e.contains("try again in 28 minutes"), "{e}");
+        // The first two drop out of the window.
+        b.admit(2, t0 + LOGON_WINDOW).unwrap();
+        assert!(b.admit(1, t0 + LOGON_WINDOW).is_err());
     }
 
     #[tokio::test]

@@ -20,27 +20,63 @@ const SERVICE: &str = "SCCM RC logon";
 /// Signature of [`load`], so the overlay can be tested with a fake store.
 pub type Lookup = fn(&str) -> Option<String>;
 
-/// The saved password for `account` (`DOMAIN\user`), if there is one.
-/// Errors (no item, access denied in the system dialog) are logged and
-/// treated as "nothing saved".
+/// Why a saved password could not be read (an item that does not exist is
+/// `Ok(None)`, not an error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupError {
+    /// Access was denied or cancelled in the macOS dialog.
+    Denied,
+    /// The saved item is not valid UTF-8.
+    NotUtf8,
+    /// Any other Keychain error (OSStatus).
+    Other(i32),
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LookupError::Denied => f.write_str(
+                "access to the saved password was denied in the macOS dialog; allow it (Always Allow) the next time the dialog appears",
+            ),
+            LookupError::NotUtf8 => f.write_str("the saved password is unreadable; save it again in the viewer"),
+            LookupError::Other(code) => write!(f, "cannot read the Keychain (error {code})"),
+        }
+    }
+}
+
+/// Signature of [`load_checked`], so callers can be tested with a fake store.
+pub type CheckedLookup = fn(&str) -> Result<Option<String>, LookupError>;
+
+/// The saved password for `account` (`DOMAIN\user`): `Ok(None)` if none is
+/// saved, an error if it exists but cannot be read.
 #[cfg(target_os = "macos")]
-pub fn load(account: &str) -> Option<String> {
+pub fn load_checked(account: &str) -> Result<Option<String>, LookupError> {
     match security_framework::passwords::get_generic_password(SERVICE, &key(account)) {
         Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => Some(s),
+            Ok(s) => Ok(Some(s)),
             Err(e) => {
                 let mut bytes = e.into_bytes();
                 wipe(&mut bytes);
-                tracing::warn!("keychain: saved password is not UTF-8; ignoring it");
-                None
+                Err(LookupError::NotUtf8)
             }
         },
-        Err(e) if e.code() == ERR_ITEM_NOT_FOUND => None,
-        Err(e) => {
-            tracing::warn!(code = e.code(), "keychain: cannot read the saved password");
-            None
+        Err(e) if e.code() == ERR_ITEM_NOT_FOUND => Ok(None),
+        Err(e) if e.code() == ERR_USER_CANCELED || e.code() == ERR_AUTH_FAILED => {
+            Err(LookupError::Denied)
         }
+        Err(e) => Err(LookupError::Other(e.code())),
     }
+}
+
+/// The saved password for `account` (`DOMAIN\user`), if there is one.
+/// Errors (access denied in the system dialog, ...) are logged and treated
+/// as "nothing saved".
+#[cfg(target_os = "macos")]
+pub fn load(account: &str) -> Option<String> {
+    load_checked(account).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "keychain: cannot read the saved password");
+        None
+    })
 }
 
 /// Store (or replace) the password for `account`.
@@ -72,6 +108,11 @@ pub fn load(_account: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn load_checked(_account: &str) -> Result<Option<String>, LookupError> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn save(_account: &str, _password: &str) {}
 
 #[cfg(not(target_os = "macos"))]
@@ -80,6 +121,12 @@ pub fn delete(_account: &str) {}
 /// `errSecItemNotFound`.
 #[cfg(target_os = "macos")]
 const ERR_ITEM_NOT_FOUND: i32 = -25300;
+/// `errSecUserCanceled`: Deny in the access dialog.
+#[cfg(target_os = "macos")]
+const ERR_USER_CANCELED: i32 = -128;
+/// `errSecAuthFailed`.
+#[cfg(target_os = "macos")]
+const ERR_AUTH_FAILED: i32 = -25293;
 
 /// Item key for an account: Windows treats `DOMAIN\user` case-insensitively,
 /// so `corp\Alice` and `CORP\alice` share one item.

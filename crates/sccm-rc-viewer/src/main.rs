@@ -2369,10 +2369,13 @@ impl App {
         };
         let r = match cmd {
             // As headless: not connected is a status, not an error.
-            Command::Status => control::status_reply(
-                has_session.then_some((self.host.as_str(), desk_w, desk_h)),
-                idle_s,
-            ),
+            Command::Status => {
+                let user = self.creds.as_ref().map(|c| c.display_name());
+                control::status_reply(
+                    has_session.then_some((self.host.as_str(), desk_w, desk_h, user.as_deref())),
+                    idle_s,
+                )
+            }
             // Only hands control back: the viewer's session stays.
             Command::Disconnect => {
                 if has_session {
@@ -2392,6 +2395,16 @@ impl App {
             // Waiting sends nothing, so it works in view-only mode too.
             ref c if self.view_only && exec::sends_input(c) => exec::view_only(),
             cmd => {
+                // secret_ref: type the password this viewer logged on with,
+                // from memory (no Keychain access, so no dialog while nobody
+                // is at the Mac).
+                let cmd = match exec::resolve_logon_password(cmd, self.creds.as_ref()) {
+                    Ok(cmd) => cmd,
+                    Err(e) => {
+                        let _ = reply.send(e);
+                        return;
+                    }
+                };
                 self.arbiter.begin_command();
                 self.control_job = Some((control::Job::new(cmd), reply, gone));
                 self.control_seen = Some((now, false));

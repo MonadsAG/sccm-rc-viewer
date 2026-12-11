@@ -53,7 +53,18 @@ pub enum Command {
         text: String,
         #[serde(default)]
         secret: bool,
+        /// Where a secret text came from, for the audit log: the account
+        /// whose saved logon password the MCP server typed (`secret_ref`).
+        /// Never the text itself. Set by the MCP server only, never taken
+        /// from a client.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
+    /// Type the password the session logged on with (MCP `secret_ref:
+    /// "logon"`). The client never sends or sees it: the side that holds the
+    /// session (the viewer, or the headless MCP session) types it from
+    /// memory, see `exec::resolve_logon_password`. No Keychain access.
+    TypeLogonPassword,
     Key {
         combo: String,
         /// Part of a password (e.g. digit by digit): the combo is never
@@ -90,6 +101,11 @@ impl Command {
                 }
                 Ok(())
             }
+            Command::TypeText {
+                secret: false,
+                source: Some(_),
+                ..
+            } => Err("a type_text with a source must be secret".into()),
             Command::Wait {
                 change: false,
                 stable_ms: None,
@@ -142,7 +158,11 @@ impl fmt::Debug for Command {
                 .field("amount", amount)
                 .field("relative", relative)
                 .finish(),
-            Command::TypeText { text, secret } => {
+            Command::TypeText {
+                text,
+                secret,
+                source,
+            } => {
                 let mut d = f.debug_struct("TypeText");
                 if *secret {
                     d.field(
@@ -152,8 +172,13 @@ impl fmt::Debug for Command {
                 } else {
                     d.field("text", text);
                 }
-                d.field("secret", secret).finish()
+                d.field("secret", secret);
+                if let Some(source) = source {
+                    d.field("source", source);
+                }
+                d.finish()
             }
+            Command::TypeLogonPassword => f.write_str("TypeLogonPassword"),
             Command::Key { combo, secret } => {
                 let mut d = f.debug_struct("Key");
                 if *secret {
@@ -210,6 +235,10 @@ pub enum Reply {
         desk_h: u16,
         mode: String,
         idle_s: u64,
+        /// The session's logon account (`DOMAIN\user`), if known. Lets the
+        /// MCP server type that account's saved password (`secret_ref`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
     },
     Error {
         code: ErrorCode,
@@ -260,6 +289,7 @@ mod tests {
             Command::TypeText {
                 text: "hi".into(),
                 secret: true,
+                source: None,
             },
             Command::Key {
                 combo: "ctrl+c".into(),
@@ -279,8 +309,37 @@ mod tests {
                 stable_ms: Some(300),
                 timeout_ms: 5000,
             },
+            Command::TypeLogonPassword,
+            Command::TypeText {
+                text: "pw".into(),
+                secret: true,
+                source: Some("CORP\\alice".into()),
+            },
             Command::Disconnect,
         ]
+    }
+
+    #[test]
+    fn older_peers_stay_compatible() {
+        // A Status from an older viewer has no user.
+        let r: Reply = serde_json::from_str(
+            r#"{"reply":"status","connected":true,"target":"t","desk_w":1,"desk_h":1,"mode":"live","idle_s":0}"#,
+        )
+        .unwrap();
+        assert!(matches!(r, Reply::Status { user: None, .. }));
+        // Plain type_text has no source on the wire and parses without one.
+        let c = Command::TypeText {
+            text: "a".into(),
+            secret: false,
+            source: None,
+        };
+        let j = serde_json::to_string(&c).unwrap();
+        assert!(!j.contains("source"), "{j}");
+        assert_eq!(serde_json::from_str::<Command>(&j).unwrap(), c);
+        assert_eq!(
+            serde_json::to_string(&Command::TypeLogonPassword).unwrap(),
+            r#"{"cmd":"type_logon_password"}"#
+        );
     }
 
     #[test]
@@ -310,7 +369,8 @@ mod tests {
             c,
             Command::TypeText {
                 text: "a".into(),
-                secret: false
+                secret: false,
+                source: None,
             }
         );
     }
@@ -332,6 +392,7 @@ mod tests {
         let c = Command::TypeText {
             text: "hunter2".into(),
             secret: true,
+            source: None,
         };
         let d = format!("{c:?}");
         assert!(!d.contains("hunter2"), "{d}");
@@ -341,6 +402,7 @@ mod tests {
         let p = Command::TypeText {
             text: "visible".into(),
             secret: false,
+            source: None,
         };
         assert!(format!("{p:?}").contains("visible"));
     }

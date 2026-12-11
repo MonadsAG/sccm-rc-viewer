@@ -42,6 +42,14 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(10);
 /// Bound on SCCM logon + RDP negotiation.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long connect waits for the Keychain. Reading the viewer's item can
+/// show a macOS access dialog (first use, or after an update); when nobody
+/// is at the Mac, connect gives up instead of hanging. The dialog stays
+/// open: once someone clicks Always Allow, later connects need nobody.
+const KEYCHAIN_WAIT: Duration = Duration::from_secs(30);
+/// A Keychain lookup (maybe an open access dialog) is still running; a
+/// second one would only stack another dialog.
+static KEYCHAIN_PENDING: AtomicBool = AtomicBool::new(false);
 const POLL: Duration = Duration::from_millis(50);
 /// Requested desktop size; the shadowed till reports its own.
 const DESK_W: u16 = 1920;
@@ -130,6 +138,10 @@ pub struct Session {
     view_only: bool,
     /// A logged-on user was reported and taken over (force).
     took_over: bool,
+    /// The credentials this session logged on with: `status` reports the
+    /// account, and `secret_ref` ("logon") types the password from here
+    /// (no Keychain access at typing time). Wiped on drop.
+    pub logon: Option<LogonCredentials>,
 }
 
 /// A session that is still starting, or was abandoned while starting. It is
@@ -156,6 +168,7 @@ impl Session {
             done,
             view_only,
             took_over: false,
+            logon: None,
         }
     }
 
@@ -423,6 +436,7 @@ impl Headless {
                         desk_h: h,
                         mode: "headless".into(),
                         idle_s,
+                        user: c.session.logon.as_ref().map(LogonCredentials::display_name),
                     }
                 }
                 None => Reply::Status {
@@ -432,6 +446,7 @@ impl Headless {
                     desk_h: 0,
                     mode: "headless".into(),
                     idle_s,
+                    user: None,
                 },
             }),
             Command::Disconnect => Ok(ok(match self.close("disconnect").await {
@@ -493,6 +508,8 @@ impl Headless {
                 }
                 Ok(ok(plan.done))
             }
+            // Replaced by run() before it gets here.
+            Command::TypeLogonPassword => Err(bad_args("no logon password to type")),
             Command::Wait {
                 change,
                 stable_ms,
@@ -612,6 +629,16 @@ impl Backend for Headless {
         let idle_s = self.idle_s();
         self.touch();
         let reaped = self.reap().await;
+        // secret_ref: type the password this session logged on with.
+        let cmd = match &self.conn {
+            Some(c) if exec::uses_logon_password(&cmd) => {
+                match exec::resolve_logon_password(cmd, c.session.logon.as_ref()) {
+                    Ok(cmd) => cmd,
+                    Err(e) => return e,
+                }
+            }
+            _ => cmd,
+        };
         let r = match cmd {
             Command::Status | Command::Disconnect => self.step(cmd, idle_s).await,
             _ if self.conn.is_none() => match reaped {
@@ -735,6 +762,8 @@ pub(crate) async fn await_first_frame(
     }
 }
 
+const KEYCHAIN_ASKING: &str = "macOS is asking on the Mac whether sccm-rc-mcp may read the saved logon password, and nobody has answered. Once someone clicks Always Allow in that dialog, connect works without anyone at the Mac.";
+
 async fn real_connect(
     target: String,
     force: bool,
@@ -746,18 +775,26 @@ async fn real_connect(
             "an earlier logon as {user} was rejected; not retrying (account lockout risk). Fix the password and restart the MCP server"
         )));
     }
-    // The Keychain lookup can block on a system dialog.
-    let creds = tokio::task::spawn_blocking(|| {
-        creds::resolve(
+    // The Keychain lookup can block on a system dialog; see KEYCHAIN_WAIT.
+    if KEYCHAIN_PENDING.swap(true, Ordering::SeqCst) {
+        return Err(session_err(KEYCHAIN_ASKING));
+    }
+    let lookup = tokio::task::spawn_blocking(|| {
+        let r = creds::resolve(
             |k| std::env::var(k).ok(),
             creds::last_user(),
-            sccm_rc_core::keychain::load,
-        )
-    })
-    .await
-    .map_err(|e| session_err(format!("credential lookup failed: {e}")))?
-    .map_err(|e| session_err(e.to_string()))?;
+            sccm_rc_core::keychain::load_checked,
+        );
+        KEYCHAIN_PENDING.store(false, Ordering::SeqCst);
+        r
+    });
+    let creds = tokio::time::timeout(KEYCHAIN_WAIT, lookup)
+        .await
+        .map_err(|_| session_err(KEYCHAIN_ASKING))?
+        .map_err(|e| session_err(format!("credential lookup failed: {e}")))?
+        .map_err(|e| session_err(e.to_string()))?;
     let user = creds.display_name();
+    let logon = creds.clone();
 
     let shared = Arc::new(Shared::default());
     let opts = RdpOptions {
@@ -798,6 +835,7 @@ async fn real_connect(
     // Registered before the start-up await: if this future is dropped (signal)
     // or times out, shutdown / the next connect stop it and wait for release.
     let mut session = Session::start(input_tx, shared, done_rx, &slot);
+    session.logon = Some(logon);
 
     session.view_only = match tokio::time::timeout(STARTUP_TIMEOUT, ready_rx).await {
         Ok(Ok(Ok(view_only))) => view_only,
@@ -1194,6 +1232,7 @@ mod tests {
             .run(Command::TypeText {
                 text: "hunter2ä".into(),
                 secret: true,
+                source: None,
             })
             .await;
         match &r {
@@ -1214,6 +1253,7 @@ mod tests {
             .run(Command::TypeText {
                 text: "a😀b".into(),
                 secret: false,
+                source: None,
             })
             .await
         {
@@ -1611,6 +1651,7 @@ mod tests {
             Command::TypeText {
                 text: "x".into(),
                 secret: false,
+                source: None,
             },
             Command::Batch {
                 steps: vec![
