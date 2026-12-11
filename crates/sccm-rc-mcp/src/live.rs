@@ -155,8 +155,10 @@ impl Backend for Live {
                 desk_h,
                 mode,
                 idle_s,
+                user,
             } if t != target => Reply::Status {
                 connected,
+                user,
                 mode: format!(
                     "{mode}; note: the viewer is connected to {t}; live mode uses the viewer's session"
                 ),
@@ -188,6 +190,7 @@ fn variant_name(cmd: &Command) -> &'static str {
         Command::Move { .. } => "move",
         Command::Scroll { .. } => "scroll",
         Command::TypeText { .. } => "type_text",
+        Command::TypeLogonPassword => "type_logon_password",
         Command::Key { .. } => "key",
         Command::Batch { .. } => "batch",
         Command::Wait { .. } => "wait",
@@ -217,6 +220,7 @@ mod tests {
             desk_h: 600,
             mode: "live".into(),
             idle_s: 0,
+            user: None,
         }
     }
 
@@ -415,6 +419,7 @@ mod tests {
         let text = |n: usize| Command::TypeText {
             text: "x".repeat(n),
             secret: false,
+            source: None,
         };
         // Short text: the plain deadline.
         assert_eq!(reply_timeout(&text(10), s), DEFAULT_TIMEOUT);

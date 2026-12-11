@@ -2,7 +2,7 @@
 //! `SCCM_USER` or the viewer's last user, the password from the viewer's
 //! Keychain item for that user or else `SCCM_PASS`.
 
-use sccm_rc_core::keychain::Lookup;
+use sccm_rc_core::keychain::{CheckedLookup, LookupError};
 use sccm_rc_core::LogonCredentials;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -13,6 +13,8 @@ pub enum CredError {
     BadUser(String),
     #[error("no password for {0}: save it in the viewer (Keychain) or set SCCM_PASS")]
     NoPassword(String),
+    #[error("password for {0}: {1}")]
+    Keychain(String, LookupError),
 }
 
 /// The viewer's last explicit-logon user (`data_dir()/last_user.txt`).
@@ -26,7 +28,7 @@ pub fn last_user() -> Option<String> {
 pub fn resolve(
     env: impl Fn(&str) -> Option<String>,
     last_user: Option<String>,
-    keychain: Lookup,
+    keychain: CheckedLookup,
 ) -> Result<LogonCredentials, CredError> {
     let var = |k: &str| env(k).filter(|v| !v.trim().is_empty());
     let user = var("SCCM_USER")
@@ -37,7 +39,15 @@ pub fn resolve(
         .map_err(|e| CredError::BadUser(e.to_string()))?;
     // The viewer keys its Keychain items by `DOMAIN\user`.
     let account = creds.display_name();
-    creds.password = keychain(&account)
+    let saved = match keychain(&account) {
+        Ok(p) => p,
+        // An unreadable item falls back to SCCM_PASS, else names the cause.
+        Err(e) => match env("SCCM_PASS").filter(|p| !p.is_empty()) {
+            Some(p) => Some(p),
+            None => return Err(CredError::Keychain(account, e)),
+        },
+    };
+    creds.password = saved
         .or_else(|| env("SCCM_PASS").filter(|p| !p.is_empty()))
         .ok_or(CredError::NoPassword(account))?;
     Ok(creds)
@@ -56,12 +66,34 @@ mod tests {
         move |k| m.get(k).cloned()
     }
 
-    fn kc_alice(account: &str) -> Option<String> {
-        (account == "CORP\\alice").then(|| "from-keychain".to_string())
+    fn kc_alice(account: &str) -> Result<Option<String>, LookupError> {
+        Ok((account == "CORP\\alice").then(|| "from-keychain".to_string()))
     }
 
-    fn kc_none(_: &str) -> Option<String> {
-        None
+    fn kc_none(_: &str) -> Result<Option<String>, LookupError> {
+        Ok(None)
+    }
+
+    fn kc_denied(_: &str) -> Result<Option<String>, LookupError> {
+        Err(LookupError::Denied)
+    }
+
+    #[test]
+    fn denied_keychain_access_is_named() {
+        let e = resolve(env_of(&[("SCCM_USER", "CORP\\alice")]), None, kc_denied).unwrap_err();
+        assert_eq!(
+            e,
+            CredError::Keychain("CORP\\alice".into(), LookupError::Denied)
+        );
+        assert!(e.to_string().contains("denied"), "{e}");
+        // SCCM_PASS still works as the fallback.
+        let c = resolve(
+            env_of(&[("SCCM_USER", "CORP\\alice"), ("SCCM_PASS", "from-env")]),
+            None,
+            kc_denied,
+        )
+        .unwrap();
+        assert_eq!(c.password, "from-env");
     }
 
     #[test]

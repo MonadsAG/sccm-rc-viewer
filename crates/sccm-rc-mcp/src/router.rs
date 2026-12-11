@@ -96,6 +96,7 @@ impl Router {
                 desk_h,
                 mode,
                 idle_s,
+                user,
             } => Reply::Status {
                 connected,
                 target,
@@ -103,6 +104,7 @@ impl Router {
                 desk_h,
                 mode: format!("{mode} ({})", extra.join("; ")),
                 idle_s,
+                user,
             },
             other => other,
         }
@@ -179,6 +181,7 @@ impl Backend for Router {
                         desk_h: 0,
                         mode: format!("both ({})", viewer.describe()),
                         idle_s: 0,
+                        user: None,
                     }
                 }
                 Command::Disconnect => Reply::Ok {
@@ -295,6 +298,7 @@ mod tests {
             desk_h: 768,
             mode: mode.into(),
             idle_s: 0,
+            user: None,
         }
     }
 

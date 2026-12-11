@@ -9,6 +9,7 @@ use crate::agent::shot::{self, ShotError, ShotSpace};
 use crate::agent::wait::WaitResult;
 use crate::agent::{keys, text};
 use crate::rdp::{FastPathInputEvent, KeyboardFlags, MousePdu, PointerFlags};
+use crate::LogonCredentials;
 
 /// Pause between the steps of a batch.
 pub const STEP_GAP: Duration = Duration::from_millis(100);
@@ -76,6 +77,44 @@ pub fn sends_input(cmd: &Command) -> bool {
         cmd,
         Command::Status | Command::Screenshot { .. } | Command::Wait { .. } | Command::Disconnect
     )
+}
+
+/// Replace every [`Command::TypeLogonPassword`] (also in batch steps) with a
+/// secret `TypeText` of the session's logon password, tagged with the
+/// account for the audit log. `logon` is the session's explicit logon;
+/// without one (not connected, or the Windows account) nothing is typed.
+pub fn resolve_logon_password(
+    cmd: Command,
+    logon: Option<&LogonCredentials>,
+) -> Result<Command, Reply> {
+    match cmd {
+        Command::TypeLogonPassword => match logon.filter(|c| !c.password.is_empty()) {
+            Some(c) => Ok(Command::TypeText {
+                text: c.password.clone(),
+                secret: true,
+                source: Some(c.display_name()),
+            }),
+            None => Err(bad_args(
+                "this session has no logon password to type (it logged on without one, e.g. with the Windows account)",
+            )),
+        },
+        Command::Batch { steps } => Ok(Command::Batch {
+            steps: steps
+                .into_iter()
+                .map(|s| resolve_logon_password(s, logon))
+                .collect::<Result<_, _>>()?,
+        }),
+        other => Ok(other),
+    }
+}
+
+/// Whether the command (or one of its batch steps) types the logon password.
+pub fn uses_logon_password(cmd: &Command) -> bool {
+    match cmd {
+        Command::TypeLogonPassword => true,
+        Command::Batch { steps } => steps.iter().any(uses_logon_password),
+        _ => false,
+    }
 }
 
 pub fn no_image() -> Reply {
@@ -261,7 +300,11 @@ pub fn plan_input(
                 done: format!("scrolled {amount} at desktop {dx},{dy}"),
             }
         }
-        Command::TypeText { text, secret } => {
+        Command::TypeText {
+            text,
+            secret,
+            source,
+        } => {
             let n = text.chars().count();
             let (events, skipped) = text::encode_text(text);
             let mut chunks = Vec::new();
@@ -283,7 +326,9 @@ pub fn plan_input(
                 }
             }
             InputPlan {
-                audit: if *secret {
+                audit: if let (true, Some(account)) = (*secret, source) {
+                    format!("type_text (secret, {n} chars, saved logon password of {account})")
+                } else if *secret {
                     format!("type_text (secret, {n} chars)")
                 } else {
                     format!("type_text {text:?}")
@@ -407,6 +452,88 @@ impl Held {
 
 #[cfg(test)]
 mod tests {
+    use crate::LogonCredentials;
+
+    fn alice() -> LogonCredentials {
+        LogonCredentials::parse("CORP\\alice", None, "s3cr3t!").unwrap()
+    }
+
+    #[test]
+    fn logon_password_becomes_secret_text_with_the_account() {
+        let c = alice();
+        let got = resolve_logon_password(Command::TypeLogonPassword, Some(&c)).unwrap();
+        assert_eq!(
+            got,
+            Command::TypeText {
+                text: "s3cr3t!".into(),
+                secret: true,
+                source: Some("CORP\\alice".into()),
+            }
+        );
+        let p = plan_input(&got, |_, _, _| unreachable!()).unwrap().unwrap();
+        assert_eq!(
+            p.audit,
+            "type_text (secret, 7 chars, saved logon password of CORP\\alice)"
+        );
+        assert!(!format!("{got:?}").contains("s3cr3t"));
+    }
+
+    #[test]
+    fn logon_password_in_batch_steps() {
+        let c = alice();
+        let got = resolve_logon_password(
+            Command::Batch {
+                steps: vec![
+                    Command::TypeLogonPassword,
+                    Command::Key {
+                        combo: "Enter".into(),
+                        secret: false,
+                    },
+                ],
+            },
+            Some(&c),
+        )
+        .unwrap();
+        assert!(!uses_logon_password(&got));
+        let Command::Batch { steps } = got else {
+            panic!()
+        };
+        assert!(matches!(&steps[0], Command::TypeText { secret: true, .. }));
+    }
+
+    #[test]
+    fn no_logon_password_types_nothing() {
+        let windows = LogonCredentials::parse("CORP\\alice", None, "").unwrap();
+        for logon in [None, Some(&windows)] {
+            let batch = Command::Batch {
+                steps: vec![
+                    Command::Key {
+                        combo: "Tab".into(),
+                        secret: false,
+                    },
+                    Command::TypeLogonPassword,
+                ],
+            };
+            assert!(uses_logon_password(&batch));
+            match resolve_logon_password(batch, logon) {
+                Err(Reply::Error { message, .. }) => {
+                    assert!(message.contains("no logon password"), "{message}")
+                }
+                r => panic!("{r:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn source_needs_secret() {
+        let c = Command::TypeText {
+            text: "x".into(),
+            secret: false,
+            source: Some("CORP\\alice".into()),
+        };
+        assert!(c.validate().is_err());
+    }
+
     use super::*;
 
     fn px(x: f64, y: f64, _r: bool) -> Result<(u16, u16), Reply> {
@@ -513,6 +640,7 @@ mod tests {
             &Command::TypeText {
                 text: "hunter2😀".into(),
                 secret: true,
+                source: None,
             },
             px,
         )
@@ -533,6 +661,7 @@ mod tests {
             &Command::TypeText {
                 text: "a".repeat(40),
                 secret: false,
+                source: None,
             },
             px,
         )
@@ -691,6 +820,7 @@ mod tests {
             Command::TypeText {
                 text: "Grüezi\n".into(),
                 secret: false,
+                source: None,
             },
             Command::Scroll {
                 x: 1.0,

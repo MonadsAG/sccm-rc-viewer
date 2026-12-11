@@ -35,15 +35,18 @@ pub const MSG_LEFT_TILL: &str =
 
 /// The reply to `status`: the viewer's session, or not connected (mode
 /// "live" either way, as headless answers `connected: false`).
-pub fn status_reply(session: Option<(&str, u16, u16)>, idle_s: u64) -> Reply {
+/// `session`: host, desktop size and the logon account (`DOMAIN\user`) if
+/// the viewer knows it (explicit logon; not with the Windows account).
+pub fn status_reply(session: Option<(&str, u16, u16, Option<&str>)>, idle_s: u64) -> Reply {
     match session {
-        Some((host, desk_w, desk_h)) => Reply::Status {
+        Some((host, desk_w, desk_h, user)) => Reply::Status {
             connected: true,
             target: Some(host.to_string()),
             desk_w,
             desk_h,
             mode: "live".into(),
             idle_s,
+            user: user.map(str::to_string),
         },
         None => Reply::Status {
             connected: false,
@@ -52,6 +55,7 @@ pub fn status_reply(session: Option<(&str, u16, u16)>, idle_s: u64) -> Reply {
             desk_h: 0,
             mode: "live".into(),
             idle_s,
+            user: None,
         },
     }
 }
@@ -387,6 +391,7 @@ pub fn cmd_name(c: &Command) -> &'static str {
         Command::Move { .. } => "move",
         Command::Scroll { .. } => "scroll",
         Command::TypeText { .. } => "type_text",
+        Command::TypeLogonPassword => "type_logon_password",
         Command::Key { .. } => "key",
         Command::Batch { .. } => "batch",
         Command::Wait { .. } => "wait",
@@ -986,6 +991,7 @@ mod tests {
         let mut j = Job::new(Command::TypeText {
             text: "x".repeat(40),
             secret: true,
+            source: None,
         });
         assert_eq!(pending(j.poll(t0, &mut f)), ms(t0, 100));
         assert_eq!(f.sent.len(), 64);
@@ -1183,6 +1189,7 @@ mod tests {
         let c = Command::TypeText {
             text: "hunter2".into(),
             secret: false,
+            source: None,
         };
         assert_eq!(cmd_name(&c), "type_text");
         assert_eq!(cmd_name(&Command::Batch { steps: vec![c] }), "batch");
@@ -1199,19 +1206,22 @@ mod tests {
                 desk_h: 0,
                 mode: "live".into(),
                 idle_s: 4,
+                user: None,
             }
         );
-        match status_reply(Some(("till", 800, 600)), 0) {
+        match status_reply(Some(("till", 800, 600, Some("CORP\\alice"))), 0) {
             Reply::Status {
                 connected,
                 target,
                 desk_w,
                 mode,
+                user,
                 ..
             } => {
                 assert!(connected);
                 assert_eq!(target.as_deref(), Some("till"));
                 assert_eq!((desk_w, mode.as_str()), (800, "live"));
+                assert_eq!(user.as_deref(), Some("CORP\\alice"));
             }
             r => panic!("{r:?}"),
         }
@@ -1276,6 +1286,7 @@ mod socket_tests {
                         desk_h: 600,
                         mode: "live".into(),
                         idle_s: 0,
+                        user: None,
                     },
                     c => Reply::Ok {
                         text: format!("ran {c:?}"),

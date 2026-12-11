@@ -275,7 +275,7 @@ fractions from 0 to 1 of the desktop with `relative: true`.
 | `click` | Click at `x`, `y`. `button` left (default), right or middle; `double` for a double click. |
 | `move` | Move the pointer without clicking, for hover effects. |
 | `scroll` | Mouse wheel at `x`, `y`. `amount` in notches, positive up, negative down. |
-| `type_text` | Type text, independent of the till's keyboard layout. `secret: true` for passwords. |
+| `type_text` | Type text, independent of the till's keyboard layout. Give `text` or `secret_ref`. `secret_ref: "logon"` types the password the session logged on with (Windows logon, lock screen, UAC), see *The logon password* below. `secret: true` for other sensitive text. |
 | `key` | Press a key or combination: `Enter`, `Esc`, `Tab`, `F5`, `Ctrl+A`, `Ctrl+Alt+Del`, `0` to `9`, `a` to `z`, `Num0` to `Num9`, `NumEnter`. `secret: true` when the key is part of a password typed key by key. |
 | `batch` | Run several steps in order in one call. Steps are `click`, `move`, `scroll`, `type_text`, `key` and `wait`, with the arguments of that tool. Stops at the first failing step. No `screenshot`, `status`, `disconnect` or nested `batch` inside. |
 | `wait` | Wait until the screen changes (`change: true`) and/or has stayed unchanged for `stable_ms`; gives up after `timeout_ms` (required, at most 5 minutes). At least one of `change` and `stable_ms` is required. |
@@ -298,10 +298,32 @@ fractions from 0 to 1 of the desktop with `relative: true`.
 - **Secrets stay out.** Text typed and keys pressed with `secret: true` are
   never logged and not echoed in the result or in error messages. The server logs to stderr only;
   stdout carries the protocol.
+- **The logon password.** AI clients refuse to type passwords, and should
+  not have to see them. With `secret_ref: "logon"` the side that holds the
+  session types the password it logged on with, from memory: the viewer in
+  live mode, the MCP server's own session in headless mode. The client only
+  gets "typed the session's logon password (secret)". Nothing reads the
+  Keychain at that moment, so no macOS dialog can appear and it works while
+  nobody is at the Mac. Limits:
+  - Only that one password, of the account `status` shows. A viewer logged
+    on with the Windows account has none to type.
+  - At most 3 times in 30 minutes. Nothing can tell whether Windows accepted
+    it, and an out-of-date password typed in a loop would lock the domain
+    account.
+  - A client could type it into a visible field (Notepad, a browser) and read
+    it from a screenshot. Only connect clients you trust with that account.
+- **Headless logon without anyone at the Mac.** The headless session reads
+  the viewer's saved password when it connects. macOS may ask once whether
+  `sccm-rc-mcp` may read it. With the signed release the answer survives
+  updates; a locally built (ad-hoc signed) app is asked again after each
+  rebuild. If nobody answers within 30 s, `connect` says
+  so instead of hanging; the dialog stays open, and once someone clicks
+  *Always Allow*, later connects need nobody.
 - **Audit log.** `connect`, `disconnect` and every action go to the viewer's
   `audit.jsonl` (on macOS in `~/Library/Application Support/sccm-rc/`), as
   entries with `"event":"agent"`. In headless mode the server writes them; in
-  live mode the viewer does. Secret text is not recorded.
+  live mode the viewer does. Secret text is not recorded; typing the logon
+  password is recorded with the account it belongs to.
 
 ## Vendored IronRDP
 
