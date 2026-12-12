@@ -59,6 +59,19 @@ pub enum Command {
         /// from a client.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+        /// Name of the stored password (MCP `secret_ref: "<name>"`) this
+        /// secret text is, for the audit log. Never the text itself. Set by
+        /// the MCP server only, never taken from a client.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<String>,
+    },
+    /// Type the stored password with this (normalized) name (MCP
+    /// `secret_ref: "<name>"`). Only a request: the MCP server replaces it
+    /// with a secret `TypeText` from its in-memory store before any backend
+    /// sees it, so neither the client nor the session side ever reads the
+    /// Keychain for it.
+    TypeStoredPassword {
+        name: String,
     },
     /// Type the password the session logged on with (MCP `secret_ref:
     /// "logon"`). The client never sends or sees it: the side that holds the
@@ -105,7 +118,17 @@ impl Command {
                 secret: false,
                 source: Some(_),
                 ..
+            }
+            | Command::TypeText {
+                secret: false,
+                stored: Some(_),
+                ..
             } => Err("a type_text with a source must be secret".into()),
+            Command::TypeText {
+                source: Some(_),
+                stored: Some(_),
+                ..
+            } => Err("a type_text has one source at most".into()),
             Command::Wait {
                 change: false,
                 stable_ms: None,
@@ -162,6 +185,7 @@ impl fmt::Debug for Command {
                 text,
                 secret,
                 source,
+                stored,
             } => {
                 let mut d = f.debug_struct("TypeText");
                 if *secret {
@@ -176,8 +200,14 @@ impl fmt::Debug for Command {
                 if let Some(source) = source {
                     d.field("source", source);
                 }
+                if let Some(stored) = stored {
+                    d.field("stored", stored);
+                }
                 d.finish()
             }
+            // The name is withheld: an unresolved request may carry anything
+            // a client put into secret_ref.
+            Command::TypeStoredPassword { .. } => f.write_str("TypeStoredPassword"),
             Command::TypeLogonPassword => f.write_str("TypeLogonPassword"),
             Command::Key { combo, secret } => {
                 let mut d = f.debug_struct("Key");
@@ -290,6 +320,7 @@ mod tests {
                 text: "hi".into(),
                 secret: true,
                 source: None,
+                stored: None,
             },
             Command::Key {
                 combo: "ctrl+c".into(),
@@ -314,6 +345,16 @@ mod tests {
                 text: "pw".into(),
                 secret: true,
                 source: Some("CORP\\alice".into()),
+                stored: None,
+            },
+            Command::TypeStoredPassword {
+                name: "app.admin".into(),
+            },
+            Command::TypeText {
+                text: "pw".into(),
+                secret: true,
+                source: None,
+                stored: Some("app.admin".into()),
             },
             Command::Disconnect,
         ]
@@ -332,9 +373,10 @@ mod tests {
             text: "a".into(),
             secret: false,
             source: None,
+            stored: None,
         };
         let j = serde_json::to_string(&c).unwrap();
-        assert!(!j.contains("source"), "{j}");
+        assert!(!j.contains("source") && !j.contains("stored"), "{j}");
         assert_eq!(serde_json::from_str::<Command>(&j).unwrap(), c);
         assert_eq!(
             serde_json::to_string(&Command::TypeLogonPassword).unwrap(),
@@ -371,6 +413,7 @@ mod tests {
                 text: "a".into(),
                 secret: false,
                 source: None,
+                stored: None,
             }
         );
     }
@@ -393,6 +436,7 @@ mod tests {
             text: "hunter2".into(),
             secret: true,
             source: None,
+            stored: None,
         };
         let d = format!("{c:?}");
         assert!(!d.contains("hunter2"), "{d}");
@@ -403,8 +447,38 @@ mod tests {
             text: "visible".into(),
             secret: false,
             source: None,
+            stored: None,
         };
         assert!(format!("{p:?}").contains("visible"));
+    }
+
+    #[test]
+    fn stored_password_name_is_withheld_in_debug() {
+        let c = Command::TypeStoredPassword {
+            name: "hunter2".into(),
+        };
+        assert_eq!(format!("{c:?}"), "TypeStoredPassword");
+        let t = Command::TypeText {
+            text: "hunter2".into(),
+            secret: true,
+            source: None,
+            stored: Some("app.admin".into()),
+        };
+        let d = format!("{t:?}");
+        assert!(!d.contains("hunter2") && d.contains("app.admin"), "{d}");
+    }
+
+    #[test]
+    fn stored_text_must_be_secret_with_one_source() {
+        let t = |secret, source: Option<&str>| Command::TypeText {
+            text: "x".into(),
+            secret,
+            source: source.map(Into::into),
+            stored: Some("n".into()),
+        };
+        assert!(t(true, None).validate().is_ok());
+        assert!(t(false, None).validate().is_err());
+        assert!(t(true, Some("CORP\\alice")).validate().is_err());
     }
 
     #[test]

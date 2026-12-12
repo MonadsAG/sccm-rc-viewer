@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::backend::Backend;
+use crate::secrets::{self, Store};
 use crate::tools::{self, Call};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -58,13 +59,23 @@ impl LogonBudget {
 pub struct Server {
     backend: Box<dyn Backend + Send>,
     logon_budget: LogonBudget,
+    /// Stored passwords for agents (`secret_ref: "<name>"`), in memory.
+    secrets: Store,
 }
 
 impl Server {
+    /// A server reading stored passwords from the Keychain; starts loading
+    /// them at once, without waiting.
     pub fn new(backend: Box<dyn Backend + Send>) -> Self {
+        Self::with_secrets(backend, Store::new(secrets::Source::keychain()))
+    }
+
+    pub fn with_secrets(backend: Box<dyn Backend + Send>, mut secrets: Store) -> Self {
+        secrets.start();
         Self {
             backend,
             logon_budget: LogonBudget::default(),
+            secrets,
         }
     }
 
@@ -74,14 +85,15 @@ impl Server {
         W: AsyncWrite + Unpin,
     {
         let r = self.run_loop(&mut input, &mut output).await;
-        self.backend.shutdown().await;
+        self.shutdown().await;
         r
     }
 
-    /// Shut the backend down (e.g. on a signal, when `serve` was cancelled).
-    /// Safe to call more than once.
+    /// Shut the backend down (e.g. on a signal, when `serve` was cancelled)
+    /// and wipe the stored passwords from memory. Safe to call more than once.
     pub async fn shutdown(&mut self) {
         self.backend.shutdown().await;
+        self.secrets.clear();
     }
 
     async fn run_loop<R, W>(&mut self, input: &mut R, output: &mut W) -> Result<()>
@@ -157,10 +169,20 @@ impl Server {
                 mode,
             } => {
                 tracing::info!(target, force, mode = mode.map(|m| m.name()), "tool connect");
+                // Stored passwords saved since the last load become available
+                // here. Waits a few seconds at most (an unanswered dialog).
+                self.secrets.reload().await;
                 let reply = self.backend.connect_as(&target, force, mode).await;
                 tools::result(reply, None)
             }
             Call::Run(cmd) => {
+                let status = matches!(cmd, Command::Status);
+                // Stored passwords come from memory, before anything else:
+                // an unknown name must not use up the logon budget.
+                let cmd = match self.secrets.resolve(cmd) {
+                    Ok(c) => c,
+                    Err(e) => return tools::error_result(format!("secret_ref: {e}")),
+                };
                 // Debug only: it redacts secret text; never serialize a Command here.
                 tracing::info!("tool {name}: {cmd:?}");
                 let uses = logon_uses(&cmd);
@@ -171,9 +193,22 @@ impl Server {
                 }
                 let secret = tools::secret_input(&cmd);
                 let reply = self.backend.run(cmd).await;
-                tools::result(reply, secret)
+                let mut result = tools::result(reply, secret);
+                if status {
+                    self.secrets.settle().await;
+                    append_text(&mut result, &self.secrets.status_text());
+                }
+                result
             }
         }
+    }
+}
+
+/// Add a line to the first text item of a tool result.
+fn append_text(result: &mut Value, line: &str) {
+    if let Some(Value::String(t)) = result.pointer_mut("/content/0/text") {
+        t.push('\n');
+        t.push_str(line);
     }
 }
 
@@ -221,12 +256,27 @@ mod tests {
     }
 
     fn server(reply: Reply) -> (Server, Arc<Mutex<Vec<Command>>>) {
+        server_with(reply, secrets::Source::empty())
+    }
+
+    fn server_with(reply: Reply, source: secrets::Source) -> (Server, Arc<Mutex<Vec<Command>>>) {
         let cmds = Arc::new(Mutex::new(Vec::new()));
-        let s = Server::new(Box::new(FakeBackend {
-            cmds: cmds.clone(),
-            reply,
-        }));
+        let s = Server::with_secrets(
+            Box::new(FakeBackend {
+                cmds: cmds.clone(),
+                reply,
+            }),
+            Store::new(source),
+        );
         (s, cmds)
+    }
+
+    /// Two stored passwords, `app.admin` and `other`.
+    fn two_secrets() -> secrets::Source {
+        secrets::Source {
+            list: Arc::new(|| Ok(vec!["App.Admin".into(), "other".into()])),
+            read: Arc::new(|a| Ok(Some(format!("value-of-{a}")))),
+        }
     }
 
     fn ok() -> Reply {
@@ -357,6 +407,95 @@ mod tests {
         assert_eq!(cmds.lock().unwrap().len(), LOGON_USES);
     }
 
+    #[tokio::test]
+    async fn stored_passwords_are_typed_by_name_without_limit() {
+        let (mut s, cmds) = server_with(ok(), two_secrets());
+        rpc(&mut s, call("connect", json!({"target":"t"}))).await;
+        for _ in 0..(LOGON_USES * 3) {
+            let r = rpc(&mut s, call("type_text", json!({"secret_ref":"APP.admin"}))).await;
+            assert_eq!(r["result"]["isError"], false, "{r}");
+            assert_eq!(
+                r["result"]["content"][0]["text"],
+                "typed stored password 'app.admin' (secret)"
+            );
+            assert!(!r.to_string().contains("value-of"), "{r}");
+        }
+        let sent = cmds.lock().unwrap().clone();
+        assert_eq!(sent.len(), LOGON_USES * 3);
+        assert!(sent.iter().all(|c| *c
+            == Command::TypeText {
+                text: "value-of-App.Admin".into(),
+                secret: true,
+                source: None,
+                stored: Some("app.admin".into()),
+            }));
+        // Named secrets do not use up the logon password's budget.
+        for _ in 0..LOGON_USES {
+            let r = rpc(&mut s, call("type_text", json!({"secret_ref":"logon"}))).await;
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        }
+        let r = rpc(&mut s, call("type_text", json!({"secret_ref":"logon"}))).await;
+        assert!(r.to_string().contains("lockout"), "{r}");
+        // A batch with a stored password.
+        let r = rpc(
+            &mut s,
+            call(
+                "batch",
+                json!({"steps":[{"type":"type_text","secret_ref":"other"},{"type":"key","combo":"Enter"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(!r.to_string().contains("value-of"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn unknown_stored_password_lists_names_and_sends_nothing() {
+        let (mut s, cmds) = server_with(ok(), two_secrets());
+        rpc(&mut s, call("connect", json!({"target":"t"}))).await;
+        let r = rpc(&mut s, call("type_text", json!({"secret_ref":"hunter2"}))).await;
+        assert_eq!(r["result"]["isError"], true);
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("available: app.admin, other"), "{t}");
+        assert!(!t.contains("hunter2") && !t.contains("value-of"), "{t}");
+        let r = rpc(
+            &mut s,
+            call(
+                "batch",
+                json!({"steps":[{"type":"key","combo":"Tab"},{"type":"type_text","secret_ref":"nope"}]}),
+            ),
+        )
+        .await;
+        assert!(r.to_string().contains("step 1"), "{r}");
+        assert!(cmds.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_lists_stored_password_names_only() {
+        let (mut s, _) = server_with(
+            Reply::Status {
+                connected: false,
+                target: None,
+                desk_w: 0,
+                desk_h: 0,
+                mode: "headless".into(),
+                idle_s: 0,
+                user: None,
+            },
+            two_secrets(),
+        );
+        rpc(&mut s, call("connect", json!({"target":"t"}))).await;
+        let r = rpc(&mut s, call("status", json!({}))).await;
+        assert_eq!(
+            r["result"]["content"][0]["text"],
+            "not connected, mode headless\nstored passwords: app.admin, other\nkeychain: ok"
+        );
+        let (mut s, _) = server(ok());
+        let r = rpc(&mut s, call("status", json!({}))).await;
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.ends_with("stored passwords: none\nkeychain: none"), "{t}");
+    }
+
     #[test]
     fn logon_budget_window() {
         let t0 = Instant::now();
@@ -477,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_secret_not_echoed() {
-        let mut s = Server::new(Box::new(Echo));
+        let mut s = Server::with_secrets(Box::new(Echo), Store::new(secrets::Source::empty()));
         for steps in [
             json!([{"type":"type_text","text":"hunter22","secret":true},{"type":"key","combo":"Enter"}]),
             json!([{"type":"key","combo":"Tab"},{"type":"type_text","text":"hunter22","secret":true},{"type":"key","combo":"Enter"}]),

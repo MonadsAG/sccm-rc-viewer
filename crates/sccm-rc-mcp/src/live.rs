@@ -191,6 +191,7 @@ fn variant_name(cmd: &Command) -> &'static str {
         Command::Scroll { .. } => "scroll",
         Command::TypeText { .. } => "type_text",
         Command::TypeLogonPassword => "type_logon_password",
+        Command::TypeStoredPassword { .. } => "type_stored_password",
         Command::Key { .. } => "key",
         Command::Batch { .. } => "batch",
         Command::Wait { .. } => "wait",
@@ -420,6 +421,7 @@ mod tests {
             text: "x".repeat(n),
             secret: false,
             source: None,
+            stored: None,
         };
         // Short text: the plain deadline.
         assert_eq!(reply_timeout(&text(10), s), DEFAULT_TIMEOUT);

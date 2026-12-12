@@ -5,6 +5,8 @@ mod headless;
 mod live;
 mod mcp;
 mod router;
+mod secret_cli;
+mod secrets;
 mod tools;
 
 use std::future::Future;
@@ -13,7 +15,7 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -32,6 +34,42 @@ enum Mode {
 struct Args {
     #[arg(long, value_enum, default_value = "headless")]
     mode: Mode,
+    /// Print what this server supports as one JSON line and exit.
+    #[arg(long)]
+    capabilities: bool,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Manage the passwords stored for agents (macOS Keychain).
+    Secret {
+        #[command(subcommand)]
+        action: secret_cli::SecretCmd,
+    },
+}
+
+/// Features clients can test for with `--capabilities` before relying on
+/// them. Only ever add entries; clients look for names, not the version.
+const CAPABILITIES: [&str; 4] = [
+    // `secret: true` on type_text and key.
+    "secret",
+    // `secret_ref: "logon"`.
+    "secret_ref_logon",
+    // `secret_ref: "<name>"`: stored passwords, listed by status.
+    "secret_ref_named",
+    // `sccm-rc-mcp secret set|list|delete`.
+    "secret_cli",
+];
+
+fn capabilities_json() -> String {
+    // By hand so "version" comes first (serde_json sorts object keys).
+    format!(
+        r#"{{"version":{},"capabilities":{}}}"#,
+        serde_json::Value::from(env!("CARGO_PKG_VERSION")),
+        serde_json::Value::from(CAPABILITIES.to_vec()),
+    )
 }
 
 /// The viewer's proven session feature set (graphics handshake, drawing
@@ -55,6 +93,13 @@ fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
     let args = Args::parse();
+    if args.capabilities {
+        println!("{}", capabilities_json());
+        return Ok(());
+    }
+    if let Some(Cmd::Secret { action }) = args.command {
+        std::process::exit(secret_cli::run(action));
+    }
     install_panic_hook();
     // Before any other thread exists, so setting the environment is race-free.
     for (k, v) in SESSION_ENV {
@@ -203,6 +248,34 @@ async fn shutdown_signal() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_line() {
+        let v: serde_json::Value = serde_json::from_str(&capabilities_json()).unwrap();
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        for c in ["secret", "secret_ref_logon", "secret_ref_named"] {
+            assert!(
+                v["capabilities"].as_array().unwrap().iter().any(|x| x == c),
+                "{c}"
+            );
+        }
+        assert!(!capabilities_json().contains('\n'));
+    }
+
+    #[test]
+    fn cli_parses() {
+        let a = Args::try_parse_from(["sccm-rc-mcp", "--capabilities"]).unwrap();
+        assert!(a.capabilities);
+        let a = Args::try_parse_from(["sccm-rc-mcp", "secret", "set", "app.admin"]).unwrap();
+        assert!(matches!(
+            a.command,
+            Some(Cmd::Secret {
+                action: secret_cli::SecretCmd::Set { .. }
+            })
+        ));
+        let a = Args::try_parse_from(["sccm-rc-mcp", "--mode", "both"]).unwrap();
+        assert!(a.command.is_none() && !a.capabilities);
+    }
 
     #[tokio::test]
     async fn catch_unwind_turns_a_panic_into_err() {

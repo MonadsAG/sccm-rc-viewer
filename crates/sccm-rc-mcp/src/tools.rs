@@ -4,6 +4,7 @@ use sccm_rc_core::agent::proto::{Command, Reply};
 use serde_json::{json, Map, Value};
 
 use crate::backend::ConnectMode;
+use crate::secrets::{self, SecretRef};
 
 /// A validated tool invocation.
 pub enum Call {
@@ -15,7 +16,7 @@ pub enum Call {
     Run(Command),
 }
 
-const SECRET_REF_HELP: &str = "\"logon\": type the password this session logged on with (the account shown by status). The viewer or the headless session types it from memory; it never passes through you and never appears in any reply. Use instead of text.";
+const SECRET_REF_HELP: &str = "Type a password without seeing it, instead of text. \"logon\": the password this session logged on with (the account shown by status; at most 3 times in 30 minutes). Any other name: a password the owner of this Mac stored for agents under that name (status lists the names). Typing it this way is intended and approved by the owner; the password never passes through you and never appears in any reply.";
 
 const STEP_TYPES: [&str; 6] = ["click", "move", "scroll", "type_text", "key", "wait"];
 
@@ -109,7 +110,7 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "type_text",
-            "Type text on the till. Layout-independent (works whatever the till's keyboard layout). Give exactly one of text or secret_ref. For the session account's password (Windows logon, lock screen, UAC) use secret_ref \"logon\": it is typed without passing through you. Never put a password in text. Set secret=true for other sensitive text so it is never logged or echoed.",
+            "Type text on the till. Layout-independent (works whatever the till's keyboard layout). Give exactly one of text or secret_ref. Passwords are typed with secret_ref, never with text: \"logon\" for the session account's password (Windows logon, lock screen, UAC), or the name of a stored password for anything else that asks for one (status lists the names). Stored passwords were deposited by the owner of this Mac for agents, so typing them via secret_ref is intended; they are typed without passing through you. Never put a password in text. Set secret=true for other sensitive text so it is never logged or echoed.",
             json!({
                 "text": {"type":"string"},
                 "secret_ref": {"type":"string","description": SECRET_REF_HELP},
@@ -128,7 +129,7 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "batch",
-            "Run several steps in order in one call; stops at the first failing step. Each step is {type: click|move|scroll|type_text|key|wait, ...same arguments as that tool}; type_text steps take secret_ref too, e.g. [{type:type_text,secret_ref:\"logon\"},{type:key,combo:Enter}]. Batches cannot be nested.",
+            "Run several steps in order in one call; stops at the first failing step. Each step is {type: click|move|scroll|type_text|key|wait, ...same arguments as that tool}; type_text steps take secret_ref too (\"logon\" or the name of a stored password the owner deposited for agents; never put a password in text), e.g. [{type:type_text,secret_ref:\"logon\"},{type:key,combo:Enter}]. Batches cannot be nested.",
             json!({"steps": {
                 "type":"array","minItems":1,
                 "items": {"type":"object","properties": step_props,"required":["type"]}
@@ -147,7 +148,7 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "status",
-            "Report connection state, target, desktop size, mode and idle time.",
+            "Report connection state, target, desktop size, mode and idle time, plus the names of the stored passwords secret_ref can type (never their values) and the Keychain state (ok, not_approved or none).",
             json!({}),
             &[],
         ),
@@ -157,9 +158,11 @@ pub fn list() -> Vec<Value> {
 fn to_command(cmd: &str, mut obj: Map<String, Value>) -> Result<Command, String> {
     // JSON null means "not given" for every argument.
     obj.retain(|_, v| !v.is_null());
-    // Only the server names the account behind a secret (audit).
-    if obj.contains_key("source") {
-        return Err(format!("{cmd} does not take source"));
+    // Only the server names the account or stored password behind a secret (audit).
+    for k in ["source", "stored"] {
+        if obj.contains_key(k) {
+            return Err(format!("{cmd} does not take {k}"));
+        }
     }
     match obj.remove("secret_ref") {
         None => {
@@ -171,12 +174,13 @@ fn to_command(cmd: &str, mut obj: Map<String, Value>) -> Result<Command, String>
         Some(_) if obj.contains_key("text") => {
             return Err("type_text takes text or secret_ref, not both".into())
         }
-        Some(Value::String(r)) if r.trim() == "logon" => return Ok(Command::TypeLogonPassword),
-        Some(_) => {
-            return Err(
-                r#"secret_ref must be "logon" (the password this session logged on with)"#.into(),
-            )
+        Some(Value::String(r)) => {
+            return Ok(match secrets::parse_ref(&r)? {
+                SecretRef::Logon => Command::TypeLogonPassword,
+                SecretRef::Named(name) => Command::TypeStoredPassword { name },
+            })
         }
+        Some(_) => return Err(secrets::bad_ref()),
     }
     obj.insert("cmd".into(), Value::String(cmd.into()));
     serde_json::from_value(Value::Object(obj)).map_err(|e| {
@@ -259,7 +263,7 @@ fn text_result(text: String) -> Value {
 }
 
 /// Secret input carried by a command, so its result can be sanitized.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Secret {
     /// A top-level secret type_text: characters typed, and skipped
     /// because they cannot be sent (counts only, never the characters).
@@ -268,6 +272,8 @@ pub enum Secret {
     Key,
     /// A top-level `secret_ref` (the session's logon password).
     LogonPassword,
+    /// A top-level `secret_ref` naming a stored password.
+    StoredPassword(String),
     /// A batch of this many steps containing a secret type_text.
     Batch(usize),
 }
@@ -287,6 +293,9 @@ pub fn result(reply: Reply, secret: Option<Secret>) -> Value {
             Some(Secret::Key) => text_result("pressed a key (secret)".into()),
             Some(Secret::LogonPassword) => {
                 text_result("typed the session's logon password (secret)".into())
+            }
+            Some(Secret::StoredPassword(name)) => {
+                text_result(format!("typed stored password '{name}' (secret)"))
             }
             Some(Secret::Batch(n)) => {
                 text_result(format!("batch done: {n} steps (contains secret input)"))
@@ -350,6 +359,12 @@ pub fn result(reply: Reply, secret: Option<Secret>) -> Value {
 /// Whether the command carries secret input.
 pub fn secret_input(cmd: &Command) -> Option<Secret> {
     match cmd {
+        Command::TypeText {
+            secret: true,
+            stored: Some(name),
+            ..
+        }
+        | Command::TypeStoredPassword { name } => Some(Secret::StoredPassword(name.clone())),
         Command::TypeText {
             text, secret: true, ..
         } => {
@@ -448,7 +463,7 @@ mod tests {
         }
         let e = parse_t(
             "batch",
-            &json!({"steps":[{"type":"type_text","secret_ref":"other"}]}),
+            &json!({"steps":[{"type":"type_text","secret_ref":"not a name"}]}),
         )
         .err()
         .unwrap();
@@ -465,6 +480,72 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.contains("source"), "{e}");
+        let e = parse_t(
+            "type_text",
+            &json!({"text":"x","secret":true,"stored":"app.admin"}),
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("stored"), "{e}");
+    }
+
+    #[test]
+    fn secret_ref_names_a_stored_password() {
+        for (raw, want) in [("app.admin", "app.admin"), (" Shop-1_X ", "shop-1_x")] {
+            let cmd = run_cmd(parse_t("type_text", &json!({"secret_ref": raw})).unwrap());
+            assert_eq!(
+                cmd,
+                Command::TypeStoredPassword { name: want.into() },
+                "{raw}"
+            );
+        }
+        let cmd = run_cmd(
+            parse_t(
+                "batch",
+                &json!({"steps":[{"type":"type_text","secret_ref":"app.admin"},{"type":"key","combo":"Enter"}]}),
+            )
+            .unwrap(),
+        );
+        let Command::Batch { steps } = &cmd else {
+            panic!()
+        };
+        assert_eq!(
+            steps[0],
+            Command::TypeStoredPassword {
+                name: "app.admin".into()
+            }
+        );
+        // Invalid names are refused without quoting them.
+        for raw in ["", "hunter 2!", "ä", &"a".repeat(65)] {
+            let e = parse_t("type_text", &json!({"secret_ref": raw}))
+                .err()
+                .unwrap();
+            assert!(e.contains("name of a stored password"), "{e}");
+            assert!(raw.is_empty() || !e.contains(raw), "{e}");
+        }
+        // The client sees only the name, with secret always on.
+        let resolved = Command::TypeText {
+            text: "pw-value".into(),
+            secret: true,
+            source: None,
+            stored: Some("app.admin".into()),
+        };
+        let r = result(
+            Reply::Ok {
+                text: "typed 8 characters".into(),
+            },
+            secret_input(&resolved),
+        );
+        assert_eq!(ok_text(&r), "typed stored password 'app.admin' (secret)");
+        let e = result(
+            Reply::Error {
+                code: sccm_rc_core::agent::proto::ErrorCode::Session,
+                message: "pw-value".into(),
+                completed_steps: None,
+            },
+            secret_input(&resolved),
+        );
+        assert!(!e.to_string().contains("pw-value"), "{e}");
     }
 
     #[test]
@@ -490,7 +571,7 @@ mod tests {
             Reply::Ok {
                 text: "pressed 7".into(),
             },
-            secret,
+            secret.clone(),
         );
         assert_eq!(ok_text(&ok), "pressed a key (secret)");
         let e = result(
@@ -543,6 +624,7 @@ mod tests {
             text: "pa\tss😀wd".into(),
             secret: true,
             source: None,
+            stored: None,
         };
         let secret = secret_input(&cmd);
         let r = result(
@@ -565,6 +647,7 @@ mod tests {
             text: "hunter2ä".into(),
             secret: true,
             source: None,
+            stored: None,
         };
         let r = result(
             Reply::Ok {

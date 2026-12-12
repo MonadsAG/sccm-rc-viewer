@@ -9,6 +9,11 @@
 //!
 //! On other platforms [`AVAILABLE`] is false and every call is a no-op; the
 //! overlay then hides the checkbox.
+//!
+//! The same module reads the *stored passwords* the MCP server types for
+//! agents (`secret_ref: "<name>"`): generic passwords under
+//! [`SECRET_SERVICE`], account = the name. Only that service is ever listed
+//! or read; nothing else in the Keychain is touched.
 
 /// Whether this build can store passwords at all.
 pub const AVAILABLE: bool = cfg!(target_os = "macos");
@@ -16,6 +21,9 @@ pub const AVAILABLE: bool = cfg!(target_os = "macos");
 /// Keychain service name of the items (shown as "Name" in Keychain Access).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SERVICE: &str = "SCCM RC logon";
+
+/// Keychain service of the stored passwords for agents (account = name).
+pub const SECRET_SERVICE: &str = "SCCM RC secret";
 
 /// Signature of [`load`], so the overlay can be tested with a fake store.
 pub type Lookup = fn(&str) -> Option<String>;
@@ -51,7 +59,15 @@ pub type CheckedLookup = fn(&str) -> Result<Option<String>, LookupError>;
 /// saved, an error if it exists but cannot be read.
 #[cfg(target_os = "macos")]
 pub fn load_checked(account: &str) -> Result<Option<String>, LookupError> {
-    match security_framework::passwords::get_generic_password(SERVICE, &key(account)) {
+    read(SERVICE, &key(account))
+}
+
+/// Read one generic password. May block on the macOS access dialog when the
+/// item does not trust this program yet (created by another program, or this
+/// program was rebuilt): callers that must not hang run it on a thread.
+#[cfg(target_os = "macos")]
+fn read(service: &str, account: &str) -> Result<Option<String>, LookupError> {
+    match security_framework::passwords::get_generic_password(service, account) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => Ok(Some(s)),
             Err(e) => {
@@ -61,10 +77,7 @@ pub fn load_checked(account: &str) -> Result<Option<String>, LookupError> {
             }
         },
         Err(e) if e.code() == ERR_ITEM_NOT_FOUND => Ok(None),
-        Err(e) if e.code() == ERR_USER_CANCELED || e.code() == ERR_AUTH_FAILED => {
-            Err(LookupError::Denied)
-        }
-        Err(e) => Err(LookupError::Other(e.code())),
+        Err(e) => Err(map_err(e.code())),
     }
 }
 
@@ -100,6 +113,93 @@ pub fn delete(account: &str) {
         Err(e) if e.code() == ERR_ITEM_NOT_FOUND => {}
         Err(e) => tracing::warn!(code = e.code(), "keychain: cannot remove the password"),
     }
+}
+
+/// The accounts (names as stored, not normalized) of all stored passwords
+/// for agents. Reads attributes only, never a password, so it shows no
+/// access dialog.
+#[cfg(target_os = "macos")]
+pub fn secret_accounts() -> Result<Vec<String>, LookupError> {
+    use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+    let found = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service(SECRET_SERVICE)
+        .load_attributes(true)
+        .limit(Limit::All)
+        .search();
+    let results = match found {
+        Ok(r) => r,
+        Err(e) if e.code() == ERR_ITEM_NOT_FOUND => return Ok(Vec::new()),
+        Err(e) => return Err(map_err(e.code())),
+    };
+    let mut accounts: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.simplify_dict())
+        // Belt and braces: the query already matches the service exactly.
+        .filter(|d| d.get("svce").map(String::as_str) == Some(SECRET_SERVICE))
+        .filter_map(|mut d| d.remove("acct"))
+        .collect();
+    accounts.sort();
+    accounts.dedup();
+    Ok(accounts)
+}
+
+/// The stored password with this account, exactly as listed by
+/// [`secret_accounts`]. Can block on the access dialog (see [`read`]).
+#[cfg(target_os = "macos")]
+pub fn secret_load(account: &str) -> Result<Option<String>, LookupError> {
+    read(SECRET_SERVICE, account)
+}
+
+/// Store (or replace) a password for agents under `account`.
+#[cfg(target_os = "macos")]
+pub fn secret_save(account: &str, password: &str) -> Result<(), LookupError> {
+    security_framework::passwords::set_generic_password(
+        SECRET_SERVICE,
+        account,
+        password.as_bytes(),
+    )
+    .map_err(|e| map_err(e.code()))
+}
+
+/// Remove the password for agents under `account`; `Ok(false)` if there was
+/// none.
+#[cfg(target_os = "macos")]
+pub fn secret_delete(account: &str) -> Result<bool, LookupError> {
+    match security_framework::passwords::delete_generic_password(SECRET_SERVICE, account) {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == ERR_ITEM_NOT_FOUND => Ok(false),
+        Err(e) => Err(map_err(e.code())),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn map_err(code: i32) -> LookupError {
+    if code == ERR_USER_CANCELED || code == ERR_AUTH_FAILED {
+        LookupError::Denied
+    } else {
+        LookupError::Other(code)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn secret_accounts() -> Result<Vec<String>, LookupError> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn secret_load(_account: &str) -> Result<Option<String>, LookupError> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn secret_save(_account: &str, _password: &str) -> Result<(), LookupError> {
+    Err(LookupError::Other(0))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn secret_delete(_account: &str) -> Result<bool, LookupError> {
+    Ok(false)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -166,5 +266,25 @@ mod tests {
         assert_eq!(load(acct).as_deref(), Some("second"));
         delete(acct);
         assert_eq!(load(acct), None);
+    }
+
+    /// Writes to the real login Keychain: `cargo test -p sccm-rc-core -- --ignored keychain`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn stored_secret_roundtrip_in_the_real_keychain() {
+        let acct = "sccm-rc-selftest.secret";
+        secret_delete(acct).unwrap();
+        assert!(!secret_accounts().unwrap().iter().any(|a| a == acct));
+        assert_eq!(secret_load(acct), Ok(None));
+        secret_save(acct, "first").unwrap();
+        secret_save(acct, "second").unwrap(); // same item, replaced
+        assert!(secret_accounts().unwrap().iter().any(|a| a == acct));
+        assert_eq!(secret_load(acct).unwrap().as_deref(), Some("second"));
+        // The logon service is a different item.
+        assert_eq!(load(acct), None);
+        assert_eq!(secret_delete(acct), Ok(true));
+        assert_eq!(secret_delete(acct), Ok(false));
+        assert!(!secret_accounts().unwrap().iter().any(|a| a == acct));
     }
 }
