@@ -392,6 +392,7 @@ pub fn cmd_name(c: &Command) -> &'static str {
         Command::Scroll { .. } => "scroll",
         Command::TypeText { .. } => "type_text",
         Command::TypeLogonPassword => "type_logon_password",
+        Command::TypeStoredPassword { .. } => "type_stored_password",
         Command::Key { .. } => "key",
         Command::Batch { .. } => "batch",
         Command::Wait { .. } => "wait",
@@ -992,6 +993,7 @@ mod tests {
             text: "x".repeat(40),
             secret: true,
             source: None,
+            stored: None,
         });
         assert_eq!(pending(j.poll(t0, &mut f)), ms(t0, 100));
         assert_eq!(f.sent.len(), 64);
@@ -1190,6 +1192,7 @@ mod tests {
             text: "hunter2".into(),
             secret: false,
             source: None,
+            stored: None,
         };
         assert_eq!(cmd_name(&c), "type_text");
         assert_eq!(cmd_name(&Command::Batch { steps: vec![c] }), "batch");

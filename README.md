@@ -275,11 +275,11 @@ fractions from 0 to 1 of the desktop with `relative: true`.
 | `click` | Click at `x`, `y`. `button` left (default), right or middle; `double` for a double click. |
 | `move` | Move the pointer without clicking, for hover effects. |
 | `scroll` | Mouse wheel at `x`, `y`. `amount` in notches, positive up, negative down. |
-| `type_text` | Type text, independent of the till's keyboard layout. Give `text` or `secret_ref`. `secret_ref: "logon"` types the password the session logged on with (Windows logon, lock screen, UAC), see *The logon password* below. `secret: true` for other sensitive text. |
+| `type_text` | Type text, independent of the till's keyboard layout. Give `text` or `secret_ref`. `secret_ref: "logon"` types the password the session logged on with (Windows logon, lock screen, UAC), see *The logon password* below. Any other `secret_ref` names a stored password, see *Stored passwords for agents* below. `secret: true` for other sensitive text. |
 | `key` | Press a key or combination: `Enter`, `Esc`, `Tab`, `F5`, `Ctrl+A`, `Ctrl+Alt+Del`, `0` to `9`, `a` to `z`, `Num0` to `Num9`, `NumEnter`. `secret: true` when the key is part of a password typed key by key. |
 | `batch` | Run several steps in order in one call. Steps are `click`, `move`, `scroll`, `type_text`, `key` and `wait`, with the arguments of that tool. Stops at the first failing step. No `screenshot`, `status`, `disconnect` or nested `batch` inside. |
 | `wait` | Wait until the screen changes (`change: true`) and/or has stayed unchanged for `stable_ms`; gives up after `timeout_ms` (required, at most 5 minutes). At least one of `change` and `stable_ms` is required. |
-| `status` | Connection state, target, desktop size, mode and idle time. In live mode the state of the viewer's session. |
+| `status` | Connection state, target, desktop size, mode and idle time. In live mode the state of the viewer's session. Also the names of the stored passwords and the Keychain state (never a password). |
 
 ### Safety
 
@@ -312,6 +312,8 @@ fractions from 0 to 1 of the desktop with `relative: true`.
     account.
   - A client could type it into a visible field (Notepad, a browser) and read
     it from a screenshot. Only connect clients you trust with that account.
+- **Stored passwords for agents.** Typed by name with `secret_ref`, from
+  the server's memory, never shown to the client; see the next section.
 - **Headless logon without anyone at the Mac.** The headless session reads
   the viewer's saved password when it connects. macOS may ask once whether
   `sccm-rc-mcp` may read it. With the signed release the answer survives
@@ -323,7 +325,100 @@ fractions from 0 to 1 of the desktop with `relative: true`.
   `audit.jsonl` (on macOS in `~/Library/Application Support/sccm-rc/`), as
   entries with `"event":"agent"`. In headless mode the server writes them; in
   live mode the viewer does. Secret text is not recorded; typing the logon
-  password is recorded with the account it belongs to.
+  password is recorded with the account it belongs to, typing a stored
+  password as `stored password '<name>' typed`.
+
+### Stored passwords for agents
+
+Agents often have to log on to an application on the remote machine, but AI
+clients refuse to type passwords and should never see them. The owner of the
+Mac can therefore deposit passwords for agents in the login Keychain, each
+under a name. An agent types one with `secret_ref: "<name>"` in `type_text`
+or in a `batch` step; the reply only says
+`typed stored password '<name>' (secret)`. This works in headless, live and
+both modes.
+
+**Storing.** Each password is a generic password in the login Keychain with
+the service `SCCM RC secret` and the name as account. The server reads that
+service only (and the viewer's `SCCM RC logon`), nothing else.
+
+```sh
+M="/Applications/SCCM RC.app/Contents/MacOS/sccm-rc-mcp"
+"$M" secret set app.admin        # asks twice, without echo
+printf '%s' "$PW" | "$M" secret set app.admin   # or from stdin
+"$M" secret list                 # names only
+"$M" secret delete app.admin
+```
+
+Names are trimmed and lower-cased and must then match `^[a-z0-9._-]{1,64}$`.
+`logon` is reserved for the session's own logon password.
+
+Scripts can also write the item directly:
+
+```sh
+security add-generic-password -U -s "SCCM RC secret" -a app.admin -w
+```
+
+**Approving access, once.** macOS only hands a Keychain item to the
+programs in its access list. An item saved with `sccm-rc-mcp secret set` was
+created by `sccm-rc-mcp` itself and is readable at once. An item created by
+another program (`security`, a script, Keychain Access) is not: the first
+time the server reads it, macOS shows a dialog on the Mac asking whether
+`sccm-rc-mcp` may use it, and may ask for the login password. Click
+**Always Allow**. That adds `sccm-rc-mcp` to the item's access list (and its
+signing identity to the item's partition list), so later reads need nobody
+at the Mac; with the signed release the approval survives updates, a locally
+built app is asked again after each rebuild. *Allow* (without "Always") is
+good for one read only, *Deny* leaves the password unavailable until the
+next attempt. Administrators who prepare a Mac by script can grant the
+access in advance instead:
+
+```sh
+security add-generic-password -U -s "SCCM RC secret" -a app.admin \
+  -T "/Applications/SCCM RC.app/Contents/MacOS/sccm-rc-mcp" -w
+# needed for items not created by sccm-rc-mcp; asks for the login password
+security set-generic-password-partition-list -S "apple-tool:,apple:,teamid:<TEAM_ID>" \
+  -s "SCCM RC secret" -a app.admin
+```
+
+(`<TEAM_ID>` is the team identifier `codesign -dv` shows for the app.)
+Keep to one way per item: replacing a password with a different program
+than the one that created it can show the dialog again.
+
+**When passwords are loaded.** The server reads all stored passwords into
+memory when it starts and again at every `connect`; typing uses that memory
+only and never touches the Keychain, so it works with nobody at the Mac. A
+password stored while the server runs can be typed after the next `connect`.
+If an access dialog is still open, `connect` waits at most 3 seconds and
+then goes on without the passwords it could not read yet; once someone
+clicks *Always Allow*, they become available without a restart. Values are
+wiped from memory when they are reloaded and when the server exits. Unlike
+the logon password, stored passwords have no rate limit.
+
+**What the client sees.** `status` ends with
+
+```text
+stored passwords: app.admin, other
+keychain: ok
+```
+
+`keychain` is `ok` (all stored passwords readable), `not_approved` (at least
+one is waiting for *Always Allow* on the Mac, named in parentheses) or
+`none` (none stored). An unknown name gets an error listing the available
+names; a name still waiting for approval gets an error asking the owner to
+click *Always Allow* on the Mac. No reply, log line or audit entry ever
+contains any part of a password.
+
+**Feature detection.** `sccm-rc-mcp --capabilities` prints one JSON line and
+exits, for clients that want to check what an installed server supports:
+
+```json
+{"version":"0.9.15","capabilities":["secret","secret_ref_logon","secret_ref_named","secret_cli"]}
+```
+
+Like the logon password, a stored password can be typed into a visible
+field and read back from a screenshot by a client that wants to. Store only
+what the connected agents may use.
 
 ## Vendored IronRDP
 

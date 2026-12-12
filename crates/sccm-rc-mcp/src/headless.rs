@@ -510,6 +510,8 @@ impl Headless {
             }
             // Replaced by run() before it gets here.
             Command::TypeLogonPassword => Err(bad_args("no logon password to type")),
+            // Replaced by the MCP server (mcp.rs) before any backend sees it.
+            Command::TypeStoredPassword { .. } => Err(bad_args("no stored password to type")),
             Command::Wait {
                 change,
                 stable_ms,
@@ -1233,6 +1235,7 @@ mod tests {
                 text: "hunter2ä".into(),
                 secret: true,
                 source: None,
+                stored: None,
             })
             .await;
         match &r {
@@ -1254,6 +1257,7 @@ mod tests {
                 text: "a😀b".into(),
                 secret: false,
                 source: None,
+                stored: None,
             })
             .await
         {
@@ -1652,6 +1656,7 @@ mod tests {
                 text: "x".into(),
                 secret: false,
                 source: None,
+                stored: None,
             },
             Command::Batch {
                 steps: vec![

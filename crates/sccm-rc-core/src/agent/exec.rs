@@ -93,6 +93,7 @@ pub fn resolve_logon_password(
                 text: c.password.clone(),
                 secret: true,
                 source: Some(c.display_name()),
+                stored: None,
             }),
             None => Err(bad_args(
                 "this session has no logon password to type (it logged on without one, e.g. with the Windows account)",
@@ -304,6 +305,7 @@ pub fn plan_input(
             text,
             secret,
             source,
+            stored,
         } => {
             let n = text.chars().count();
             let (events, skipped) = text::encode_text(text);
@@ -326,7 +328,11 @@ pub fn plan_input(
                 }
             }
             InputPlan {
-                audit: if let (true, Some(account)) = (*secret, source) {
+                audit: if let (true, Some(name)) = (*secret, stored) {
+                    // Fixed wording: only the server sets `stored`, from a
+                    // name it found in its own store.
+                    format!("stored password '{name}' typed")
+                } else if let (true, Some(account)) = (*secret, source) {
                     format!("type_text (secret, {n} chars, saved logon password of {account})")
                 } else if *secret {
                     format!("type_text (secret, {n} chars)")
@@ -468,6 +474,7 @@ mod tests {
                 text: "s3cr3t!".into(),
                 secret: true,
                 source: Some("CORP\\alice".into()),
+                stored: None,
             }
         );
         let p = plan_input(&got, |_, _, _| unreachable!()).unwrap().unwrap();
@@ -525,11 +532,25 @@ mod tests {
     }
 
     #[test]
+    fn stored_password_audit_names_only_the_name() {
+        let t = Command::TypeText {
+            text: "s3cr3t!".into(),
+            secret: true,
+            source: None,
+            stored: Some("app.admin".into()),
+        };
+        let p = plan_input(&t, |_, _, _| unreachable!()).unwrap().unwrap();
+        assert_eq!(p.audit, "stored password 'app.admin' typed");
+        assert!(!p.done.contains("s3cr3t"), "{}", p.done);
+    }
+
+    #[test]
     fn source_needs_secret() {
         let c = Command::TypeText {
             text: "x".into(),
             secret: false,
             source: Some("CORP\\alice".into()),
+            stored: None,
         };
         assert!(c.validate().is_err());
     }
@@ -641,6 +662,7 @@ mod tests {
                 text: "hunter2😀".into(),
                 secret: true,
                 source: None,
+                stored: None,
             },
             px,
         )
@@ -662,6 +684,7 @@ mod tests {
                 text: "a".repeat(40),
                 secret: false,
                 source: None,
+                stored: None,
             },
             px,
         )
@@ -821,6 +844,7 @@ mod tests {
                 text: "Grüezi\n".into(),
                 secret: false,
                 source: None,
+                stored: None,
             },
             Command::Scroll {
                 x: 1.0,
